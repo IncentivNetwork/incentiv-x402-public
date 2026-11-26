@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SettleResponse } from "@x402/core/types";
 import type { Hex } from "viem";
@@ -94,19 +94,12 @@ export class MemoryStore implements SettledStore {
       if (claimedAt !== undefined) {
         if (nonceUsedAt !== undefined) this.submitted.set(k, nonceUsedAt);
         if (checkpoint !== undefined) this.operationCheckpoints.set(k, checkpoint);
-        if (result.success) {
-          // Keep the claim as long as a result would be after observing success.
-          this.claims.set(k, pinnedAt(Date.now()));
-          try {
-            this.save();
-          } catch {
-            /* still failing; the pin is kept in memory */
-          }
-        } else {
-          // A failure is never reported as a success, so it needs no pin; the claim is restored as it was.
-          this.claims.set(k, claimedAt);
-        }
+        // Keep the claim as long as a result would be after observing success. A failure is never reported as a
+        // success, so it needs no pin; the claim is restored as it was.
+        this.claims.set(k, result.success ? pinnedAt(Date.now()) : claimedAt);
       }
+      // If this write fails too, the pin is kept in memory.
+      this.saveRestored();
       throw e;
     }
   }
@@ -119,7 +112,12 @@ export class MemoryStore implements SettledStore {
   private saveClaim(hash: string, submitted: boolean) {
     const k = hash.toLowerCase();
     this.prune();
-    if (this.submitted.has(k)) return;
+    if (this.submitted.has(k)) {
+      // A resend keeps the claim's lifetime but still writes it: a failed release whose undo failed too may have left a
+      // file without the claim, and the payment must not be submitted again on a claim the file does not hold.
+      this.save();
+      return;
+    }
     const before = this.claims.get(k);
     const now = Date.now();
     this.claims.set(k, submitted ? pinnedAt(now) : now);
@@ -130,6 +128,8 @@ export class MemoryStore implements SettledStore {
       this.submitted.delete(k);
       if (before === undefined) this.claims.delete(k);
       else this.claims.set(k, before);
+      // Nothing is submitted, so a restart must not find a submission.
+      this.saveRestored();
       throw e;
     }
   }
@@ -204,10 +204,24 @@ export class MemoryStore implements SettledStore {
       this.claims.set(k, at);
       if (nonceUsedAt !== undefined) this.submitted.set(k, nonceUsedAt);
       if (checkpoint !== undefined) this.operationCheckpoints.set(k, checkpoint);
+      this.saveRestored();
       throw e;
     }
   }
   protected save() {}
+  /**
+   * Writes the restored results and claims again after a failed save: a file store replaces its file before it syncs
+   * the directory, so the file may hold the update the caller is told failed. Grace observations restart on load, and
+   * a checkpoint stays valid, so their rollbacks need no write. If this write fails too, the file keeps the update until
+   * a later write, and a restart before then loads it as if the process had stopped right after writing it.
+   */
+  private saveRestored() {
+    try {
+      this.save();
+    } catch {
+      /* still failing; the first error is reported */
+    }
+  }
 }
 
 type StoredBlock = { number: string; hash: Hex };
@@ -231,15 +245,29 @@ function encodeCheckpoint(checkpoint: OperationCheckpoint): StoredCheckpoint {
   return { head: block(checkpoint.head), next: checkpoint.next && block(checkpoint.next), earliest: String(checkpoint.earliest) };
 }
 
+function readStoreFile(path: string): Buffer | undefined {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    // A missing store is safe to initialize. An inaccessible one may hold reported settlements.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+}
+
 /**
  * A JSON file, rewritten atomically on each change and synced to disk before the rename, so a power loss leaves
  * either the old file or the new one. Enough for the single facilitator process.
  */
 export class FileStore extends MemoryStore {
+  private ancestorsSynced = false;
   constructor(private readonly path: string) {
     super();
-    if (!existsSync(path)) return;
-    const data = JSON.parse(readFileSync(path, "utf8")) as {
+    const file = readStoreFile(path);
+    if (file === undefined) return;
+    // A loaded claim lets a payment be submitted without another write, so its entries must be durable first.
+    this.syncStorePath();
+    const data = JSON.parse(file.toString("utf8")) as {
       settled?: Record<string, SettleResponse>;
       settledAt?: Record<string, number>;
       claims?: string[] | Record<string, number>;
@@ -278,7 +306,7 @@ export class FileStore extends MemoryStore {
     this.prune();
   }
   protected override save() {
-    mkdirSync(dirname(this.path), { recursive: true });
+    this.ensureStoreDirectory();
     const tmp = `${this.path}.tmp`;
     const fd = openSync(tmp, "w");
     try {
@@ -297,16 +325,61 @@ export class FileStore extends MemoryStore {
       closeSync(fd);
     }
     renameSync(tmp, this.path);
-    // The rename itself is durable once the directory is synced. Not every platform can open a directory.
-    try {
-      const dir = openSync(dirname(this.path), "r");
-      try {
-        fsyncSync(dir);
-      } finally {
-        closeSync(dir);
-      }
-    } catch {
-      /* best effort */
-    }
+    this.syncStorePath();
   }
+
+  private ensureStoreDirectory() {
+    // The entry of a directory created here is not synced yet, so the directories above are synced again. The path goes
+    // to the filesystem as given: it follows a symlink before a "..", which resolve() would drop.
+    if (mkdirSync(dirname(this.path), { recursive: true }) !== undefined) this.ancestorsSynced = false;
+    // Before the file is replaced: a write that fails here leaves the file as it was.
+    this.syncAncestors();
+  }
+
+  private syncStorePath() {
+    syncStoreDirectory(dirname(this.path));
+    this.syncAncestors();
+  }
+
+  private syncAncestors() {
+    if (this.ancestorsSynced) return;
+    // An earlier process may have created these directories, or published the file, and stopped before syncing them.
+    // One this process may not open is skipped, also when this process created a directory in it: no process with
+    // these permissions can sync it, so a restart could not tell it from any other ancestor. The walk starts from the
+    // real path, which also turns \\?\UNC\server\share into \\server\share, so it stops at the share.
+    for (let child = realpathSync.native(dirname(this.path)); dirname(child) !== child; child = dirname(child)) {
+      syncStoreDirectory(dirname(child), true);
+    }
+    this.ancestorsSynced = true;
+  }
+}
+
+/** Sync the entries of a directory that holds the store file or one of its directories. */
+function syncStoreDirectory(path: string, refusalAllowed = false) {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (refusalAllowed && (code === "EACCES" || code === "EPERM")) return;
+    // Windows can refuse a read-only directory descriptor even when file writes work.
+    if (process.platform === "win32" && (code === "EISDIR" || code === "EPERM" || code === "EACCES")) return;
+    throw syncError(path, e);
+  }
+  try {
+    fsyncSync(fd);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    // Windows may also open the directory and then refuse to flush the descriptor.
+    const unsupported = code === "EINVAL" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS";
+    if (!unsupported && !(process.platform === "win32" && code === "EPERM")) throw syncError(path, e);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Names the directory, since an error from a descriptor carries no path. The code stays for callers that check it. */
+function syncError(path: string, error: unknown) {
+  const { code, message } = error as NodeJS.ErrnoException;
+  return Object.assign(new Error(`cannot sync directory ${path}: ${message}`, { cause: error }), { code, path });
 }

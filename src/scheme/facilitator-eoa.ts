@@ -311,15 +311,19 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
           if (!(await this.mayStillLand(d, v.invalidReason ?? "", deadline))) return this.fail(v.invalidReason ?? "unexpected_settle_error", v.invalidMessage ?? "", d.sender);
           submit = false;
         }
+        // Whether an earlier settle submitted it and lost the answer: a copy of it may then be in a mempool.
+        const claimedBefore = this.store.isClaimed(d.txHash);
         if (submit) {
-          // Whether an earlier settle submitted it and lost the answer: a copy of it may then be in a mempool.
-          const claimedBefore = this.store.isClaimed(d.txHash);
           try {
             this.store.claimForSubmission(d.txHash);
           } catch (e) {
             this.log({ event: "store_error", hash: d.txHash, error: logMessage(e) });
-            return this.fail("store_unavailable", "the facilitator cannot record payments right now; nothing was submitted", d.sender);
+            if (!claimedBefore) return this.fail("store_unavailable", "the facilitator cannot record payments right now; nothing was submitted", d.sender);
+            // Submitted before: it is not sent again on a claim the file may not hold, but that copy can still land.
+            submit = false;
           }
+        }
+        if (submit) {
           try {
             await withDeadline(this.chain.client.sendRawTransaction({ serializedTransaction: d.raw as `0x02${string}` }), deadline - this.now());
           } catch (e) {

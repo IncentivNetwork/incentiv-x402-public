@@ -511,6 +511,51 @@ test("a success is reported only once it is recorded; a resend reports it once s
   assert.equal(store.get(hash)?.success, true);
 });
 
+test("a resend whose claim cannot be written sends nothing and still reports the earlier copy, in both schemes", async () => {
+  class FailingStore extends MemoryStore {
+    failing = false;
+    failed = 0;
+    protected override save() {
+      if (!this.failing) return;
+      this.failed++;
+      throw new Error("EIO: i/o error");
+    }
+  }
+  // EOA transfers. The copy an earlier settle submitted shows up only after the resend tried to write its claim.
+  const store = new FailingStore();
+  const d = { txHash: `0x${"b1".repeat(32)}`, sender: merchant, ...payment };
+  store.claimForSubmission(d.txHash);
+  store.failing = true;
+  const e = new IncentivEoaTxFacilitatorScheme({ store, log: () => {}, settleTimeoutMs: 10_000, pollIntervalMs: 5 });
+  let sent = false;
+  Object.assign(e, {
+    chain: { client: {
+      getTransactionReceipt: async () => { if (store.failed === 0) throw new Error("not found"); return paidReceipt; },
+      sendRawTransaction: async () => { sent = true; },
+    } },
+    checkDeadline: () => {},
+    checkChain: async () => {},
+  });
+  const settleOnce = (e as unknown as { settleOnce(d: unknown, r: unknown): Promise<{ success: boolean; errorReason?: string }> }).settleOnce.bind(e);
+  assert.equal((await settleOnce(d, req())).errorReason, "settle_unrecorded", "not store_unavailable: it was submitted before");
+  assert.ok(!sent, "the payment is not sent again on a claim the store could not write");
+
+  // User operations.
+  const opStore = new FailingStore();
+  opStore.claimForSubmission(opHash);
+  opStore.failing = true;
+  const bundler = await fakeBundler((method: string) =>
+    method === "eth_getUserOperationReceipt" && opStore.failed > 0 ? { success: true, receipt: { transactionHash: `0x${"11".repeat(32)}` } } : null);
+  try {
+    const s = userOpScheme(opStore, bundler.url);
+    Object.assign(s, { settleTimeoutMs: 10_000, pollIntervalMs: 5 });
+    assert.equal((await s.settle(opPayload as never, req() as never)).errorReason, "settle_unrecorded");
+    assert.ok(!bundler.methods.includes("eth_sendUserOperation"));
+  } finally {
+    bundler.close();
+  }
+});
+
 test("an entry that expired starts again from no payers", () => {
   const t0 = Date.parse("2026-11-19T00:00:00Z");
   let clock = t0;

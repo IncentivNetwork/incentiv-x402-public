@@ -553,15 +553,20 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
         if (!(await this.mayStillLand(c, v.invalidReason ?? "", deadline))) return this.fail(v.invalidReason ?? "unexpected_settle_error", v.invalidMessage ?? "", c.payer);
         submit = false;
       }
-      if (submit && !hasBundlerReceipt && this.now() < deadline) {
-        // Whether an earlier settle submitted it and lost the answer: a copy of it may then still be queued.
-        const claimedBefore = this.store.isClaimed(c.userOpHash);
+      let send = submit && !hasBundlerReceipt && this.now() < deadline;
+      // Whether an earlier settle submitted it and lost the answer: a copy of it may then still be queued.
+      const claimedBefore = this.store.isClaimed(c.userOpHash);
+      if (send) {
         try {
           this.store.claimForSubmission(c.userOpHash);
         } catch (e) {
           this.log({ event: "store_error", hash: c.userOpHash, error: logMessage(e) });
-          return this.fail("store_unavailable", "the facilitator cannot record payments right now; nothing was submitted", c.payer);
+          if (!claimedBefore) return this.fail("store_unavailable", "the facilitator cannot record payments right now; nothing was submitted", c.payer);
+          // Submitted before: it is not sent again on a claim the file may not hold, but that copy can still land.
+          send = false;
         }
+      }
+      if (send) {
         try {
           await withDeadline(sendUserOp(this.chain, c.op), deadline - this.now());
         } catch (e) {
