@@ -3,11 +3,11 @@ import type { Address, Hex } from "viem";
 import type { Network, PaymentPayload, PaymentRequirements, SchemeNetworkFacilitator, SettleResponse, VerifyResponse } from "@x402/core/types";
 import { erc20Abi, TRANSFER_GATE_REASONS, transferGateAbi } from "../abi.js";
 import { EOA_SCHEME, MAINNET, MAX_TIMEOUT_SECONDS, NETWORK, type IncentivConfig } from "../constants.js";
-import { checkPaysRequirements, checkUsdcPositive, logMessage, logToStderr, PaymentError, publicMessage } from "../decode.js";
+import { checkPaysRequirements, checkUsdcPositive, isExpired, logMessage, logToStderr, PaymentError, publicMessage } from "../decode.js";
 import { decodeEoaPayment, type DecodedEoaPayment } from "../eoa.js";
 import { settlementStore, type SettledStore } from "../facilitator/store.js";
 import { makeChain, nonceRefusal, refusedOnSubmit, SettleDeadlineError, withDeadline, type Chain } from "../userop.js";
-import { nonceUsedPastGrace, recordNonceUsed } from "../facilitator/claim-recovery.js";
+import { claimSubmission, holdsClaim, nonceUsedPastGrace, recordNonceUsed, releaseClaim, releaseUnsent, STORE_UNAVAILABLE } from "../facilitator/claim-recovery.js";
 import type { EoaPaymentPayload } from "./client-eoa.js";
 import type { FacilitatorOptions } from "./facilitator.js";
 import type { TransactionReceipt } from "viem";
@@ -29,6 +29,8 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
   private readonly inflight = new Map<string, Promise<SettleResponse>>();
   /** Payers with a settlement in progress: an EOA has one nonce sequence, so one payment at a time. */
   private readonly busy = new Set<string>();
+  /** Claims recorded too late to submit that the store could not release (holdsClaim). */
+  private readonly unsent = new Set<string>();
 
   constructor(options: FacilitatorOptions = {}) {
     this.cfg = options.config ?? MAINNET;
@@ -57,7 +59,7 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
       // A payment this facilitator submitted that executed, but whose settle timed out or could not be recorded:
       // the chain no longer matches the payload (its nonce is used), so it is valid as is, and the settle that
       // follows records it and reports it once. That is how a verify-first merchant recovers it.
-      const claimed = this.store.isClaimed(d.txHash);
+      const claimed = holdsClaim(this.store, this.unsent, d.txHash);
       const receipt = claimed ? await this.receipt(d.txHash) : undefined;
       if (receipt?.status === "success") {
         if (!hasPaymentTransfer(receipt.logs, d.sender, d)) throw new PaymentError("payment_transfer_missing", TRANSFER_MISSING);
@@ -70,8 +72,9 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
       } catch (e) {
         // Submitted here before and it may still land (pending past its deadline, or mined but not yet visible):
         // valid, so a verify-first merchant settles again, and that settle waits for the receipt without
-        // submitting it again.
-        if (claimed && !receipt && e instanceof PaymentError && (await this.mayStillLand(d, e.reason, this.now() + this.settleTimeoutMs))) {
+        // submitting it again. If validUntil passed during the checks, recovery goes by that, not by the failed check.
+        const reason = isExpired(d.validUntil, this.now()) ? "payment_expired" : e instanceof PaymentError ? e.reason : undefined;
+        if (claimed && !receipt && reason !== undefined && this.mayStillLand(d, reason)) {
           return { isValid: true, payer: d.sender };
         }
         throw e;
@@ -94,8 +97,9 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
 
   /** The facilitator enforces the deadline; the chain has no validity window. */
   private checkDeadline(d: DecodedEoaPayment, req: PaymentRequirements): void {
-    const nowSeconds = Math.floor(this.now() / 1000);
-    if (d.validUntil <= nowSeconds) throw new PaymentError("payment_expired", "validUntil has passed");
+    const now = this.now();
+    if (isExpired(d.validUntil, now)) throw new PaymentError("payment_expired", "validUntil has passed");
+    const nowSeconds = Math.floor(now / 1000);
     if (d.validUntil > nowSeconds + Math.min(req.maxTimeoutSeconds, MAX_TIMEOUT_SECONDS) + CLOCK_SKEW_SECONDS) {
       throw new PaymentError("invalid_payment_requirements", "validUntil is further away than maxTimeoutSeconds");
     }
@@ -220,12 +224,10 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
   /**
    * Whether a claimed payment whose checks failed with `reason` may still land, so the answer must stay retryable:
    * its nonce is used (mined, not yet visible to the receipt lookup), or its deadline passed (the facilitator
-   * enforces it, the chain does not) and the chain does not show its nonce unused, pending included.
+   * enforces it, the chain does not). No read ends that before the claim expires: a lagging node can miss a copy.
    */
-  private async mayStillLand(d: DecodedEoaPayment, reason: string, deadline: number): Promise<boolean> {
-    if (!this.store.isClaimed(d.txHash)) return false;
-    if (reason === "nonce_used") return true;
-    return reason === "payment_expired" && (this.store.isSubmitted(d.txHash) || (await this.within(deadline, () => this.nonceUsed(d))) !== false);
+  private mayStillLand(d: DecodedEoaPayment, reason: string): boolean {
+    return this.store.isClaimed(d.txHash) && (reason === "nonce_used" || reason === "payment_expired");
   }
 
   /** Waits one poll interval, or less if the deadline comes first. */
@@ -237,6 +239,8 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
     // The whole settle, lookups, checks and submission included, fits in one window.
     const deadline = this.now() + this.settleTimeoutMs;
     const sender = d.sender.toLowerCase();
+    // A claim this process recorded too late and could not release stands for no submission: release it first.
+    if (!releaseUnsent(this.store, this.unsent, d.txHash, this.log)) return this.fail("store_unavailable", STORE_UNAVAILABLE, d.sender);
     const outcome = (receipt: TransactionReceipt): SettleResponse => {
       const hash = d.txHash;
       let r: SettleResponse;
@@ -308,24 +312,24 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
           const v = this.invalid(e, "unexpected_settle_error");
           // Submitted here before and it may still land: wait for the receipt instead of failing, and never submit
           // it again (past its deadline, or with its nonce used).
-          if (!(await this.mayStillLand(d, v.invalidReason ?? "", deadline))) return this.fail(v.invalidReason ?? "unexpected_settle_error", v.invalidMessage ?? "", d.sender);
+          // If validUntil passed during the checks, recovery goes by that, not by the failed check.
+          const reason = isExpired(d.validUntil, this.now()) ? "payment_expired" : v.invalidReason ?? "";
+          if (!this.mayStillLand(d, reason)) return this.fail(v.invalidReason ?? "unexpected_settle_error", v.invalidMessage ?? "", d.sender);
           submit = false;
         }
-        // Whether an earlier settle submitted it and lost the answer: a copy of it may then be in a mempool.
-        const claimedBefore = this.store.isClaimed(d.txHash);
+        let submittedAt = this.now();
+        let claimedBefore = false;
         if (submit) {
-          try {
-            this.store.claimForSubmission(d.txHash);
-          } catch (e) {
-            this.log({ event: "store_error", hash: d.txHash, error: logMessage(e) });
-            if (!claimedBefore) return this.fail("store_unavailable", "the facilitator cannot record payments right now; nothing was submitted", d.sender);
-            // Submitted before: it is not sent again on a claim the file may not hold, but that copy can still land.
-            submit = false;
-          }
+          const next = claimSubmission({
+            store: this.store, hash: d.txHash, validUntil: d.validUntil, deadline, now: this.now, log: this.log, unsent: this.unsent,
+            fail: (reason, message) => this.fail(reason, message, d.sender),
+          });
+          if ("answer" in next) return next.answer;
+          ({ submit, submittedAt, claimedBefore } = next);
         }
         if (submit) {
           try {
-            await withDeadline(this.chain.client.sendRawTransaction({ serializedTransaction: d.raw as `0x02${string}` }), deadline - this.now());
+            await withDeadline(this.chain.client.sendRawTransaction({ serializedTransaction: d.raw as `0x02${string}` }), deadline - submittedAt);
           } catch (e) {
             const message = e instanceof Error ? e.message : String(e);
             if (/already known|known transaction|already in/i.test(message)) {
@@ -337,11 +341,7 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
               receipt = await this.within(deadline, () => this.receipt(d.txHash));
               const used = receipt || nonceRefusal(message) || claimedBefore ? true : await this.within(deadline, () => this.nonceUsed(d));
               if (used === false) {
-                try {
-                  this.store.release(d.txHash);
-                } catch (e) {
-                  this.log({ event: "store_error", hash: d.txHash, error: logMessage(e) });
-                }
+                releaseClaim(this.store, d.txHash, this.log);
                 this.log({ event: "payment_error", reason: "tx_rejected", error: logMessage(e) });
                 return this.fail("tx_rejected", publicMessage(e), d.sender);
               }

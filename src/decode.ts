@@ -17,6 +17,11 @@ export class PaymentError extends Error {
   }
 }
 
+/** Whether a payment's `validUntil`, in seconds, has passed at `atMs`, in milliseconds. */
+export function isExpired(validUntil: number, atMs: number): boolean {
+  return validUntil <= Math.floor(atMs / 1000);
+}
+
 /** A JSON log line on stderr: the default where no `log` function is given, so errors are never silent. */
 export function logToStderr(line: Record<string, unknown>): void {
   console.error(JSON.stringify({ time: new Date().toISOString(), ...line }));

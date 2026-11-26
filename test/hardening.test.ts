@@ -12,6 +12,7 @@ import express from "express";
 import { createFacilitatorApp, rateKey } from "../src/facilitator/app.js";
 import { Catalog, CATALOG_LIMITS, QueryTooLongError } from "../src/facilitator/catalog.js";
 import { CLAIM_TTL_MS, FileStore, MemoryStore, NONCE_USED_GRACE_MS, RESULT_TTL_MS } from "../src/facilitator/store.js";
+import { claimSubmission } from "../src/facilitator/claim-recovery.js";
 import { checkPaysRequirements, logMessage, PaymentError, publicMessage } from "../src/decode.js";
 import { IncentivEoaTxFacilitatorScheme, IncentivUserOpFacilitatorScheme, MAINNET } from "../src/index.js";
 import { BundlerRpcError, bundlerRpc, nonceRefusal } from "../src/userop.js";
@@ -971,7 +972,7 @@ test("verify does not treat malformed or reverted bundle locations as payment pr
       const scheme = userOpScheme(store, bundler.url);
       Object.assign(scheme, {
         checkDeadline: () => { throw new PaymentError("payment_expired", "validUntil has passed"); },
-        mayStillLand: async () => false,
+        mayStillLand: () => false,
       });
       Object.assign((scheme as unknown as { chain: { client: object } }).chain.client, {
         getTransactionReceipt: async () => {
@@ -1003,7 +1004,7 @@ test("verify keeps a claimed payment retryable when a stale bundle has no matchi
     const scheme = userOpScheme(store, bundler.url);
     Object.assign(scheme, {
       checkDeadline: () => { throw new PaymentError("payment_expired", "validUntil has passed"); },
-      mayStillLand: async () => true,
+      mayStillLand: () => true,
     });
     Object.assign((scheme as unknown as { chain: { client: object } }).chain.client, {
       getTransactionReceipt: async () => chainReceipt,
@@ -1954,18 +1955,13 @@ test("a retry of a claimed payment whose nonce is used waits for its receipt ins
   Object.assign(e, { settleTimeoutMs: 200 });
   assert.equal((await settleOnce(never, req())).errorReason, "settle_timeout");
   assert.ok(store.isClaimed(never.txHash));
-  // Expired with the nonce unused: it never landed, so the answer is immediate.
-  Object.assign((e as unknown as { chain: { client: object } }).chain.client, { getTransactionCount: async () => 0 });
+  // Expired, with the nonce unused or unreadable: a lagging node can miss a pending copy, so the claim waits.
   expired = true;
-  Object.assign(e, { settleTimeoutMs: 10_000 });
-  const started = Date.now();
-  assert.equal((await settleOnce(never, req())).errorReason, "payment_expired");
-  assert.ok(Date.now() - started < 5_000, "answered without waiting for the window");
-  // Expired, and the RPC cannot say whether the nonce is used: it may still be pending, so the claim waits.
-  Object.assign((e as unknown as { chain: { client: object } }).chain.client, { getTransactionCount: async () => { throw new Error("rpc down"); } });
-  Object.assign(e, { settleTimeoutMs: 200 });
-  assert.equal((await settleOnce(never, req())).errorReason, "settle_timeout", "not the final payment_expired");
-  assert.ok(store.isClaimed(never.txHash));
+  for (const count of [async () => 0, async () => { throw new Error("rpc down"); }]) {
+    Object.assign((e as unknown as { chain: { client: object } }).chain.client, { getTransactionCount: count });
+    assert.equal((await settleOnce(never, req())).errorReason, "settle_timeout", "not the final payment_expired");
+    assert.ok(store.isClaimed(never.txHash));
+  }
 
   // User operations.
   let opLookups = 0;
@@ -2670,89 +2666,53 @@ test("a pin is written once a later save works", () => {
   assert.ok((store.saved?.get("0xaa") ?? 0) > Date.now() + CLAIM_TTL_MS, "the pinned claim time reached storage");
 });
 
-test("user operations: a claimed operation past its deadline waits while the bundler may still hold it", async () => {
-  let held: "queued" | "absent" | "error" = "queued";
-  const server = createServer((r, res) => {
-    let body = "";
-    r.on("data", (c) => (body += c));
-    r.on("end", () => {
-      const { id, method } = JSON.parse(body) as { id: number; method: string };
-      res.setHeader("content-type", "application/json");
-      if (method === "eth_getUserOperationByHash") {
-        if (held === "error") return void res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "unavailable" } }));
-        return void res.end(JSON.stringify({ jsonrpc: "2.0", id, result: held === "queued" ? { userOperation: {}, blockNumber: null } : null }));
-      }
-      res.end(JSON.stringify({ jsonrpc: "2.0", id, result: null }));
-    });
-  });
-  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+test("user operations: a claimed operation past its deadline waits for its receipt when the bundler does not know it", async () => {
+  // The bundler answers null to every lookup, as it may for an operation it still holds.
+  const bundler = await fakeBundler(null);
   try {
-    const store = new MemoryStore();
-    const s = userOpScheme(store, `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
-    const parsed = (s as unknown as { parse(): Record<string, unknown> }).parse();
-    Object.assign(s, { pollIntervalMs: 5, parse: () => ({ ...parsed, validUntil: Math.floor(Date.now() / 1000) - 60 }) });
-    store.claim(opHash);
-    // Queued at the bundler, or the bundler cannot say: the claim waits for a receipt.
-    for (const h of ["queued", "error"] as const) {
-      held = h;
-      Object.assign(s, { settleTimeoutMs: 200 });
-      assert.equal((await s.settle(opPayload as never, req() as never)).errorReason, "settle_timeout", h);
-      assert.ok(store.isClaimed(opHash));
+    for (const record of ["claim", "claimForSubmission"] as const) {
+      // The nonce is unused, or its read gives no answer.
+      for (const used of [false, undefined]) {
+        const store = new MemoryStore();
+        const s = userOpScheme(store, bundler.url);
+        const parsed = (s as unknown as { parse(): Record<string, unknown> }).parse();
+        Object.assign(s, {
+          settleTimeoutMs: 200, pollIntervalMs: 5, nonceUsed: async () => used,
+          parse: () => ({ ...parsed, validUntil: Math.floor(Date.now() / 1000) - 60 }),
+        });
+        store[record](opHash);
+        assert.equal((await s.settle(opPayload as never, req() as never)).errorReason, "settle_timeout", `${record}, nonce used: ${used}`);
+        assert.ok(store.isClaimed(opHash));
+      }
     }
-    // Not held and the nonce unused: it never landed and cannot, so payment_expired is final.
-    held = "absent";
-    Object.assign(s, { settleTimeoutMs: 10_000 });
-    assert.equal((await s.settle(opPayload as never, req() as never)).errorReason, "payment_expired");
-    // The nonce read gives no answer: the claim waits.
-    Object.assign(s, { settleTimeoutMs: 200, nonceUsed: async () => undefined });
-    assert.equal((await s.settle(opPayload as never, req() as never)).errorReason, "settle_timeout");
+    assert.ok(!bundler.methods.includes("eth_sendUserOperation"));
   } finally {
-    server.close();
+    bundler.close();
   }
 });
 
 
-test("verify keeps a claimed payment that may still land valid, in both schemes, and refuses one that cannot", async () => {
-  // User operations, past their deadline with no receipt yet.
-  let held: "queued" | "absent" | "unsupported" = "queued";
-  const server = createServer((r, res) => {
-    let body = "";
-    r.on("data", (c) => (body += c));
-    r.on("end", () => {
-      const { id, method } = JSON.parse(body) as { id: number; method: string };
-      res.setHeader("content-type", "application/json");
-      if (method === "eth_getUserOperationByHash") {
-        if (held === "unsupported") return void res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "method not found" } }));
-        return void res.end(JSON.stringify({ jsonrpc: "2.0", id, result: held === "queued" ? { userOperation: {}, blockNumber: null } : null }));
-      }
-      res.end(JSON.stringify({ jsonrpc: "2.0", id, result: null }));
-    });
-  });
-  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+test("verify keeps an expired claimed payment valid while its outcome is unknown", async () => {
+  // User operations, past their deadline with no receipt yet. The bundler answers null to every lookup.
+  const bundler = await fakeBundler(null);
   try {
     const store = new MemoryStore();
-    const s = userOpScheme(store, `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    const s = userOpScheme(store, bundler.url);
     const parsed = (s as unknown as { parse(): Record<string, unknown> }).parse();
     Object.assign(s, { parse: () => ({ ...parsed, validUntil: Math.floor(Date.now() / 1000) - 60 }) });
     assert.equal((await s.verify(opPayload as never, req() as never)).invalidReason, "payment_expired", "not claimed: expired");
     store.claim(opHash);
-    for (const h of ["queued", "unsupported"] as const) {
-      held = h;
-      assert.equal((await s.verify(opPayload as never, req() as never)).isValid, true, `${h}: may still land`);
-    }
-    held = "absent";
-    assert.equal((await s.verify(opPayload as never, req() as never)).invalidReason, "payment_expired", "cannot land: final");
+    assert.equal((await s.verify(opPayload as never, req() as never)).isValid, true, "claimed: may still land");
     // And the settle that follows waits for the receipt without submitting it again.
-    held = "queued";
     let sent = false;
     Object.assign(s, { settleTimeoutMs: 200, pollIntervalMs: 5, checkChain: async () => { sent = true; throw new Error("checks must not run"); } });
     assert.equal((await s.settle(opPayload as never, req() as never)).errorReason, "settle_timeout");
     assert.ok(!sent && store.isClaimed(opHash));
   } finally {
-    server.close();
+    bundler.close();
   }
 
-  // EOA transfers: past the deadline, and the nonce pending or unknown.
+  // EOA transfers: past the deadline, whatever the pending nonce reads would say.
   const eoaStore = new MemoryStore();
   const e = new IncentivEoaTxFacilitatorScheme({ store: eoaStore, log: () => {} });
   const d = { txHash: `0x${"f1".repeat(32)}`, sender: merchant, amount: 1n, nonce: 0, validUntil: Math.floor(Date.now() / 1000) - 60 };
@@ -2766,11 +2726,28 @@ test("verify keeps a claimed payment that may still land valid, in both schemes,
   });
   assert.equal((await e.verify({} as never, req() as never)).invalidReason, "payment_expired", "not claimed: expired");
   eoaStore.claim(d.txHash);
-  assert.equal((await e.verify({} as never, req() as never)).isValid, true, "pending: may still land");
-  count = new Error("rpc down");
-  assert.equal((await e.verify({} as never, req() as never)).isValid, true, "unknown: may still land");
-  count = 0;
-  assert.equal((await e.verify({} as never, req() as never)).invalidReason, "payment_expired", "nonce unused: final");
+  let nonceReads = 0;
+  Object.assign((e as unknown as { chain: { client: object } }).chain.client, {
+    getTransactionCount: async () => {
+      nonceReads++;
+      if (count instanceof Error) throw count;
+      return count;
+    },
+  });
+  // A lagging node can report the nonce unused, so no read ends recovery while the claim lasts.
+  for (const c of [1, new Error("rpc down"), 0]) {
+    count = c;
+    assert.equal((await e.verify({} as never, req() as never)).isValid, true, `nonce read ${String(c)}: may still land`);
+  }
+  assert.equal(nonceReads, 0);
+  // That lasts until the claim expires, an hour after a claim made without a submission.
+  const realNow = Date.now;
+  Date.now = () => realNow() + CLAIM_TTL_MS;
+  try {
+    assert.equal((await e.verify({} as never, req() as never)).invalidReason, "payment_expired", "the claim expired: final");
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test("a self-payment refused at the payTo limit cannot help a waiting listing earn admission", () => {
@@ -3302,4 +3279,240 @@ test("read-only EOA recovery polling lets another payment from the payer submit"
     await oldSettle;
   }
   assert.equal((await oldSettle).success, true);
+});
+
+/** A facilitator of either scheme with its own clock, a 5 second settle window and stub chain clients. */
+const clockedScheme = (scheme: string, bundlerUrl: string, o: {
+  store: MemoryStore; validUntil: number; now: () => number; log: (line: Record<string, unknown>) => void;
+  landed?: () => boolean; sent?: () => void; checks?: () => void;
+}) => {
+  const options = { store: o.store, now: o.now, log: o.log, settleTimeoutMs: 5_000, pollIntervalMs: 1 };
+  if (scheme === "eoa") {
+    const eoa = new IncentivEoaTxFacilitatorScheme(options);
+    Object.assign(eoa, {
+      parse: async () => ({ ...payment, sender: merchant, txHash: clockedHash(scheme), nonce: 0, validUntil: o.validUntil }),
+      checkChain: async () => o.checks?.(),
+      chain: { client: {
+        getTransactionReceipt: async () => { if (o.landed?.()) return paidReceipt; throw new Error("not found"); },
+        getTransactionCount: async () => 0,
+        sendRawTransaction: async () => o.sent?.(),
+      } },
+    });
+    return eoa;
+  }
+  const userOp = userOpScheme(o.store, bundlerUrl);
+  const parsed = (userOp as unknown as { parse(): Record<string, unknown> }).parse();
+  const checked = { ...parsed, validUntil: o.validUntil };
+  Object.assign(userOp, { ...options, parse: () => checked, checkChain: async () => { o.checks?.(); return checked; } });
+  return userOp;
+};
+const clockedHash = (scheme: string): Hex => scheme === "userop" ? opHash : `0x${"d1".repeat(32)}`;
+
+test("a claim write that exhausts the pay or settle window never broadcasts in either scheme", { timeout: 5_000 }, async () => {
+  let userOpSends = 0;
+  let landed = false;
+  const bundler = await fakeBundler((method: string) =>
+    landed && method === "eth_getUserOperationReceipt"
+      ? { success: true, receipt: { transactionHash: `0x${"ab".repeat(32)}` } } : null, (method) => {
+    if (method === "eth_sendUserOperation") userOpSends++;
+    return false;
+  });
+  try {
+    for (const scheme of ["eoa", "userop"]) {
+      for (const expires of [false, true]) {
+        for (const prior of [false, true]) {
+          landed = false;
+          let now = Date.now();
+          const start = now;
+          const validUntil = Math.floor(start / 1000) + (expires ? 2 : 60);
+          const store = new MemoryStore();
+          const hash = clockedHash(scheme);
+          if (prior) store.claimForSubmission(hash);
+          const claim = store.claimForSubmission.bind(store);
+          store.claimForSubmission = (key) => {
+            claim(key);
+            now += expires ? 2_000 : 5_000;
+            landed = expires && prior;
+          };
+          let txSends = 0;
+          const logged: Record<string, unknown>[] = [];
+          const facilitator = clockedScheme(scheme, bundler.url, {
+            store, validUntil, now: () => now, log: (l) => logged.push(l), landed: () => landed, sent: () => { txSends++; },
+          });
+          const result = await facilitator.settle(opPayload as never, req());
+          assert.equal(result.errorReason, expires ? (prior ? undefined : "payment_expired") : "settle_timeout", scheme);
+          assert.equal(result.success, expires && prior);
+          assert.equal(store.isClaimed(hash), prior && !expires);
+          assert.equal(txSends + userOpSends, 0);
+          assert.equal(logged.some((l) => l.event === "submit_skipped" && l.hash === hash), !prior);
+          if (!expires) assert.equal(/nothing was submitted/.test(result.errorMessage ?? ""), !prior, "only a first attempt is known not to have been submitted");
+        }
+      }
+    }
+  } finally {
+    bundler.close();
+  }
+});
+
+test("checks that exhaust the pay or settle window record no claim and never broadcast in either scheme", { timeout: 5_000 }, async () => {
+  let landed = false;
+  const bundler = await fakeBundler((method: string) => landed && method === "eth_getUserOperationReceipt"
+    ? { success: true, receipt: { transactionHash: `0x${"ab".repeat(32)}` } } : null);
+  try {
+    for (const scheme of ["eoa", "userop"]) {
+      for (const expires of [false, true]) {
+        for (const prior of [false, true]) {
+          landed = false;
+          let now = Date.now();
+          const store = new MemoryStore();
+          const hash = clockedHash(scheme);
+          if (prior) store.claimForSubmission(hash);
+          let claims = 0;
+          store.claimForSubmission = () => { claims++; };
+          const logged: Record<string, unknown>[] = [];
+          let txSends = 0;
+          const facilitator = clockedScheme(scheme, bundler.url, {
+            store, validUntil: Math.floor(now / 1000) + (expires ? 2 : 60), now: () => now, log: (l) => logged.push(l),
+            landed: () => landed, sent: () => { txSends++; },
+            checks: () => {
+              now += expires ? 2_000 : 5_000;
+              landed = expires && prior;
+            },
+          });
+          const result = await facilitator.settle(opPayload as never, req());
+          const label = `${scheme}, expires: ${expires}, prior: ${prior}`;
+          assert.equal(result.errorReason, expires ? (prior ? undefined : "payment_expired") : "settle_timeout", label);
+          assert.equal(claims, 0, label);
+          assert.equal(store.isClaimed(hash), prior && !expires, label);
+          assert.equal(txSends, 0, label);
+          assert.equal(logged.some((l) => l.event === "submit_skipped"), !prior, label);
+        }
+      }
+    }
+    assert.ok(!bundler.methods.includes("eth_sendUserOperation"));
+  } finally {
+    bundler.close();
+  }
+});
+
+test("checks that fail after validUntil passes leave a submitted payment recoverable in either scheme", { timeout: 5_000 }, async () => {
+  let landed = false;
+  const bundler = await fakeBundler((method: string) => landed && method === "eth_getUserOperationReceipt"
+    ? { success: true, receipt: { transactionHash: `0x${"ab".repeat(32)}` } } : null);
+  try {
+    for (const scheme of ["eoa", "userop"]) {
+      for (const expires of [false, true]) {
+        for (const prior of [false, true]) {
+          const label = `${scheme}, expires: ${expires}, prior: ${prior}`;
+          // Only a payment submitted before whose validUntil passed by the time its checks fail may still land.
+          const recoverable = expires && prior;
+          const store = new MemoryStore();
+          const hash = clockedHash(scheme);
+          if (prior) store.claimForSubmission(hash);
+          const start = Date.now();
+          let now = start;
+          let settling = false;
+          let txSends = 0;
+          landed = false;
+          const facilitator = clockedScheme(scheme, bundler.url, {
+            store, validUntil: Math.floor(start / 1000) + 2, now: () => now, log: () => {},
+            landed: () => landed, sent: () => { txSends++; },
+            checks: () => {
+              if (expires) now += 2_000;
+              // The copy submitted before lands while the checks of the settle run.
+              landed = settling && recoverable;
+              throw new PaymentError("insufficient_funds", "the balance is below the amount");
+            },
+          });
+          const verified = await facilitator.verify(opPayload as never, req());
+          assert.equal(verified.isValid, recoverable, label);
+          if (!recoverable) assert.equal(verified.invalidReason, "insufficient_funds", label);
+          now = start;
+          settling = true;
+          const result = await facilitator.settle(opPayload as never, req());
+          assert.equal(result.errorReason, recoverable ? undefined : "insufficient_funds", label);
+          assert.equal(store.isClaimed(hash), prior && !recoverable, label);
+          assert.equal(txSends, 0, label);
+        }
+      }
+    }
+    assert.ok(!bundler.methods.includes("eth_sendUserOperation"));
+  } finally {
+    bundler.close();
+  }
+});
+
+test("the unsent claims a process remembers are only those the store still holds", () => {
+  const store = new FlakyStore();
+  const [gone, held, late] = ["0xaa", "0xbb", "0xcc"];
+  store.claimForSubmission(held);
+  const unsent = new Set([gone, held]);
+  // The claim write succeeds but uses up the window, and the release that follows fails.
+  let now = 0;
+  const claim = store.claimForSubmission.bind(store);
+  store.claimForSubmission = (hash) => {
+    claim(hash);
+    now = 5;
+    store.failing = true;
+  };
+  const next = claimSubmission({
+    store, hash: late, validUntil: 60, deadline: 5, now: () => now, log: () => {}, unsent,
+    fail: (reason) => ({ success: false, errorReason: reason, transaction: "", network: "eip155:1" }),
+  });
+  assert.ok("answer" in next && next.answer.errorReason === "store_unavailable");
+  assert.deepEqual([...unsent].sort(), [held, late]);
+});
+
+test("a late claim that cannot be released stays retryable and is released by the next settle in either scheme", { timeout: 5_000 }, async () => {
+  const bundler = await fakeBundler(null);
+  try {
+    for (const scheme of ["eoa", "userop"]) {
+      for (const expires of [false, true]) {
+        bundler.methods.length = 0;
+        let now = Date.now();
+        let step = 0;
+        const store = new FlakyStore();
+        const hash = clockedHash(scheme);
+        const claim = store.claimForSubmission.bind(store);
+        store.claimForSubmission = (key) => {
+          claim(key);
+          now += expires ? 2_000 : 5_000;
+          store.failing = true;
+        };
+        const logged: Record<string, unknown>[] = [];
+        let txSends = 0;
+        const validUntil = Math.floor(now / 1000) + (expires ? 2 : 60);
+        const facilitator = clockedScheme(scheme, bundler.url, {
+          store, validUntil, now: () => (now += step), log: (l) => logged.push(l), sent: () => { txSends++; },
+        });
+        const sends = () => txSends + bundler.methods.filter((m) => m === "eth_sendUserOperation").length;
+        const result = await facilitator.settle(opPayload as never, req());
+        assert.equal(result.errorReason, "store_unavailable", `${scheme}, expires: ${expires}`);
+        assert.match(result.errorMessage ?? "", /nothing was submitted/);
+        assert.ok(logged.some((l) => l.event === "store_error" && l.hash === hash));
+        assert.equal(sends(), 0);
+        assert.ok(store.isSubmitted(hash), "the claim stays");
+        const label = `${scheme}, expires: ${expires}`;
+        // This process knows nothing was submitted: /verify does not count the claim, and while storage still
+        // fails a retry cannot release it and stays retryable.
+        assert.equal((await facilitator.verify(opPayload as never, req())).invalidReason, expires ? "payment_expired" : undefined, label);
+        assert.equal((await facilitator.settle(opPayload as never, req())).errorReason, "store_unavailable", label);
+        assert.equal(sends(), 0);
+        assert.ok(store.isSubmitted(hash), "the claim stays");
+        // Storage works again. After a restart the claim may stand for a submission, so /verify accepts it.
+        store.failing = false;
+        store.claimForSubmission = claim;
+        const restarted = clockedScheme(scheme, bundler.url, { store, validUntil, now: () => now, log: () => {} });
+        assert.equal((await restarted.verify(opPayload as never, req())).isValid, true, label);
+        // In this process the next settle releases the claim first, and the payment settles as a first attempt: past
+        // validUntil it is final, and otherwise it is submitted.
+        step = 500;
+        assert.equal((await facilitator.settle(opPayload as never, req())).errorReason, expires ? "payment_expired" : "settle_timeout", label);
+        assert.equal(store.isClaimed(hash), !expires, label);
+        assert.equal(sends(), expires ? 0 : 1, label);
+      }
+    }
+  } finally {
+    bundler.close();
+  }
 });

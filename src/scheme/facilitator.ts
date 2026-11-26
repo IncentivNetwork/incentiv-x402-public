@@ -2,7 +2,7 @@ import { getAddress, hashMessage, isAddressEqual, recoverAddress, decodeFunction
 import type { Network, PaymentPayload, PaymentRequirements, SchemeNetworkFacilitator, SettleResponse, VerifyResponse } from "@x402/core/types";
 import { accountAbi, accountFactoryAbi, entryPointAbi, erc20Abi, TRANSFER_GATE_REASONS, transferGateAbi } from "../abi.js";
 import { MAINNET, MAX_TIMEOUT_SECONDS, NETWORK, SCHEME, ZERO32, type IncentivConfig } from "../constants.js";
-import { checkPaysRequirements, checkUsdcPositive, decodePaymentOp, logMessage, logToStderr, PaymentError, publicMessage, type DecodedPayment } from "../decode.js";
+import { checkPaysRequirements, checkUsdcPositive, decodePaymentOp, isExpired, logMessage, logToStderr, PaymentError, publicMessage, type DecodedPayment } from "../decode.js";
 import { settlementStore, type SettledStore } from "../facilitator/store.js";
 import {
   bundlerRpc,
@@ -23,7 +23,7 @@ import {
   type OpReceipt,
   type UserOp,
 } from "../userop.js";
-import { nonceUsedPastGrace, recordNonceUsed } from "../facilitator/claim-recovery.js";
+import { claimSubmission, holdsClaim, nonceUsedPastGrace, recordNonceUsed, releaseClaim, releaseUnsent, STORE_UNAVAILABLE } from "../facilitator/claim-recovery.js";
 import { OperationHistory } from "../facilitator/operation-history.js";
 import type { UserOpPaymentPayload } from "./client.js";
 import { TRANSFER_MISSING, userOperationOutcome } from "../facilitator/settlement.js";
@@ -66,6 +66,8 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
   private readonly now: () => number;
   private readonly log: (line: Record<string, unknown>) => void;
   private readonly inflight = new Map<string, Promise<SettleResponse>>();
+  /** Claims recorded too late to submit that the store could not release (holdsClaim). */
+  private readonly unsent = new Set<string>();
   private readonly operationHistory: OperationHistory;
 
   constructor(options: FacilitatorOptions = {}) {
@@ -96,7 +98,7 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
       // An operation this facilitator submitted that executed, but whose settle timed out or could not be
       // recorded: the chain no longer matches the payload (its nonce is used), so it is valid as is, and the
       // settle that follows records it and reports it once. That is how a verify-first merchant recovers it.
-      const claimed = this.store.isClaimed(parsed.userOpHash);
+      const claimed = holdsClaim(this.store, this.unsent, parsed.userOpHash);
       const deadline = this.now() + this.settleTimeoutMs;
       const bundled = claimed ? await this.within(deadline, () => getOpReceipt(this.chain, parsed.userOpHash)) : undefined;
       const chainReceipt = bundled?.transactionHash
@@ -115,9 +117,10 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
       } catch (e) {
         // Submitted here before and it may still land (queued past its deadline, or bundled but not yet visible):
         // valid, so a verify-first merchant settles again, and that settle waits for the receipt without
-        // submitting it again.
+        // submitting it again. If validUntil passed during the checks, recovery goes by that, not by the failed check.
         const inconclusive = outcome === undefined;
-        if (claimed && inconclusive && e instanceof PaymentError && (await this.mayStillLand(parsed, e.reason, this.now() + this.settleTimeoutMs))) {
+        const reason = isExpired(parsed.validUntil, this.now()) ? "payment_expired" : e instanceof PaymentError ? e.reason : undefined;
+        if (claimed && inconclusive && reason !== undefined && this.mayStillLand(parsed, reason)) {
           return { isValid: true, payer: parsed.payer };
         }
         throw e;
@@ -140,8 +143,9 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
 
   /** The facilitator enforces the deadline; the chain has no validity window. */
   private checkDeadline({ validUntil, maxTimeoutSeconds }: { validUntil: number; maxTimeoutSeconds: number }): void {
-    const nowSeconds = Math.floor(this.now() / 1000);
-    if (validUntil <= nowSeconds) throw new PaymentError("payment_expired", "validUntil has passed");
+    const now = this.now();
+    if (isExpired(validUntil, now)) throw new PaymentError("payment_expired", "validUntil has passed");
+    const nowSeconds = Math.floor(now / 1000);
     const window = Math.min(maxTimeoutSeconds, MAX_TIMEOUT_SECONDS) + CLOCK_SKEW_SECONDS;
     if (validUntil > nowSeconds + window) throw new PaymentError("invalid_payment_requirements", "validUntil is further away than maxTimeoutSeconds");
   }
@@ -313,14 +317,6 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
     return publicMessage(reason, 1_000);
   }
 
-  private releaseClaim(hash: string) {
-    try {
-      this.store.release(hash);
-    } catch (e) {
-      this.log({ event: "store_error", hash, error: logMessage(e) });
-    }
-  }
-
   private fail(reason: string, message: string, payer?: Address, transaction = ""): SettleResponse {
     return { success: false, errorReason: reason, errorMessage: message, payer, transaction, network: NETWORK };
   }
@@ -335,34 +331,23 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
     return { ...located, outcome };
   }
 
-  /**
-   * Whether the bundler holds this operation, queued or included (`eth_getUserOperationByHash`). Only an explicit
-   * `null` result is absence. An error, including a bundler without the method, or an answer without a result, is
-   * undefined: the operation may still be queued.
-   */
-  private async opKnown(hash: Hex): Promise<boolean | undefined> {
+  /** ERC-7769 permits a null lookup result for a queued operation. Only a positive answer is evidence. */
+  private async opKnown(hash: Hex): Promise<boolean> {
     try {
       const found = await bundlerRpc(this.chain, "eth_getUserOperationByHash", [hash]);
-      if (found === null) return false;
-      return typeof found === "object" ? true : undefined;
+      return found !== null && typeof found === "object";
     } catch {
-      return undefined;
+      return false;
     }
   }
 
   /**
-   * Whether a claimed operation whose checks failed with `reason` may still land, so the answer must stay
-   * retryable: its nonce is used (bundled, not yet visible to the receipt lookup), or its deadline passed (the
-   * facilitator enforces it, the chain does not) and neither the bundler nor the chain shows it absent.
+   * Whether a claimed payment whose checks failed with `reason` may still land, so the answer must stay retryable:
+   * its nonce is used (mined, not yet visible to the receipt lookup), or its deadline passed (the facilitator
+   * enforces it, the chain does not). No read ends that before the claim expires: a lagging node can miss a copy.
    */
-  private async mayStillLand(c: Parsed, reason: string, deadline: number): Promise<boolean> {
-    if (!this.store.isClaimed(c.userOpHash)) return false;
-    if (reason === "nonce_used") return true;
-    if (reason !== "payment_expired") return false;
-    if (this.store.isSubmitted(c.userOpHash)) return true;
-    const absent =
-      (await this.within(deadline, () => this.opKnown(c.userOpHash))) === false && (await this.within(deadline, () => this.nonceUsed(c.op))) === false;
-    return !absent;
+  private mayStillLand(c: Parsed, reason: string): boolean {
+    return this.store.isClaimed(c.userOpHash) && (reason === "nonce_used" || reason === "payment_expired");
   }
 
   /** Whether the operation's nonce has been used on chain; undefined if the RPC cannot say. */
@@ -401,6 +386,8 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
       const v = this.invalid(e, "unexpected_settle_error");
       return this.fail(v.invalidReason ?? "unexpected_settle_error", v.invalidMessage ?? "", undefined);
     }
+    // A claim this process recorded too late and could not release stands for no submission: release it first.
+    if (!releaseUnsent(this.store, this.unsent, c.userOpHash, this.log)) return this.fail("store_unavailable", STORE_UNAVAILABLE, c.payer);
     // A success is reported only once it is durably recorded, so one payment is never a success twice (SPEC 2.3).
     // If the write fails, the claim stays and resending the same payload records and reports it once storage works.
     const remember = (r: SettleResponse) => {
@@ -550,25 +537,24 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
         const v = this.invalid(e, "unexpected_settle_error");
         // Submitted here before and it may still land: wait for the receipt instead of failing, and never submit it
         // again (past its deadline, or with its nonce used).
-        if (!(await this.mayStillLand(c, v.invalidReason ?? "", deadline))) return this.fail(v.invalidReason ?? "unexpected_settle_error", v.invalidMessage ?? "", c.payer);
+        // If validUntil passed during the checks, recovery goes by that, not by the failed check.
+        const reason = isExpired(c.validUntil, this.now()) ? "payment_expired" : v.invalidReason ?? "";
+        if (!this.mayStillLand(c, reason)) return this.fail(v.invalidReason ?? "unexpected_settle_error", v.invalidMessage ?? "", c.payer);
         submit = false;
       }
-      let send = submit && !hasBundlerReceipt && this.now() < deadline;
-      // Whether an earlier settle submitted it and lost the answer: a copy of it may then still be queued.
-      const claimedBefore = this.store.isClaimed(c.userOpHash);
-      if (send) {
-        try {
-          this.store.claimForSubmission(c.userOpHash);
-        } catch (e) {
-          this.log({ event: "store_error", hash: c.userOpHash, error: logMessage(e) });
-          if (!claimedBefore) return this.fail("store_unavailable", "the facilitator cannot record payments right now; nothing was submitted", c.payer);
-          // Submitted before: it is not sent again on a claim the file may not hold, but that copy can still land.
-          send = false;
-        }
+      let submittedAt = this.now();
+      let claimedBefore = false;
+      if (submit && !hasBundlerReceipt) {
+        const next = claimSubmission({
+          store: this.store, hash: c.userOpHash, validUntil: c.validUntil, deadline, now: this.now, log: this.log, unsent: this.unsent,
+          fail: (reason, message) => this.fail(reason, message, c.payer),
+        });
+        if ("answer" in next) return next.answer;
+        ({ submit, submittedAt, claimedBefore } = next);
       }
-      if (send) {
+      if (submit && !hasBundlerReceipt) {
         try {
-          await withDeadline(sendUserOp(this.chain, c.op), deadline - this.now());
+          await withDeadline(sendUserOp(this.chain, c.op), deadline - submittedAt);
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           if (/already (known|in)|duplicate|replacement/i.test(message)) {
@@ -582,7 +568,7 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
             if (!receipt && !claimedBefore &&
                 (await this.within(deadline, () => this.opKnown(c.userOpHash))) !== true &&
                 (await this.within(deadline, () => this.nonceUsed(c.op))) === false) {
-              this.releaseClaim(c.userOpHash);
+              releaseClaim(this.store, c.userOpHash, this.log);
               this.log({ event: "payment_error", reason: "userop_rejected", error: logMessage(e) });
               return this.fail("userop_rejected", publicMessage(e, 1_000), c.payer);
             }
