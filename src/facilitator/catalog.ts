@@ -200,8 +200,8 @@ const MAX_LIMIT = 100;
  *
  * Self-payments (payer is payTo) never add strength. When a payTo or the catalog is full, a new entry takes the
  * place of the weakest one only if it is stronger, or if the weakest has not been paid for `staleMs`; a tie keeps
- * the incumbent. A refused entry's strength is remembered (in memory, for `staleMs`), so a real route keeps gaining
- * strength from each customer until it gets in.
+ * the incumbent. A refused entry's strength is remembered for `staleMs`, saved with the catalog, so a real route
+ * keeps gaining strength from each customer until it gets in.
  *
  * An entry's details (description, schema, listed price) come from whoever pays, so each version is scored by
  * the USDC recently paid for it (halving every `versionHalfLifeMs`), and the best-scored one is served; a tie
@@ -232,7 +232,7 @@ export const CATALOG_LIMITS = {
   maxPaymentsPerPayer: 4,
   /** Refused entries whose payers are remembered; the least recently paid is forgotten first. */
   maxPendingKeys: 2_000,
-  /** Other versions of a listing kept per entry, in memory, while they compete with the one served. */
+  /** Other versions of a listing kept per entry while they compete with the one served. */
   maxAlternatives: 2,
   /** Ways to pay listed per entry: one per scheme a version was paid with, so either scheme's filter finds it. */
   maxAccepts: 2,
@@ -270,10 +270,20 @@ interface Version {
 }
 /** A version competing with the served one, with its own details and the schemes it was paid with. */
 interface Alternative extends Version {
-  /** Unknown for a version carried over from a refused entry, until it is paid again. */
-  entry?: DiscoveryEntry;
+  entry: DiscoveryEntry;
   schemesPaid: SchemesPaid;
 }
+type WaitingVersion = Version & { entry: DiscoveryEntry };
+type WaitingEntry = { payTo: string; payers: Payers; paid: bigint; lastPaid: number; versions: WaitingVersion[] };
+type StoredVersion = Omit<WaitingVersion, "fingerprint"> & { schemesPaid?: Record<string, number> };
+type Stored = DiscoveryEntry & {
+  payers?: unknown; payments?: unknown; paid?: unknown; score?: unknown; scoreAt?: unknown; schemesPaid?: unknown;
+  alternatives?: StoredVersion[];
+};
+const finiteTime = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0;
+// This is a sum of payments. Its bound must leave room for totals above one payment's limit.
+const storedPaidAmount = (x: unknown) => typeof x === "string" && /^\d{1,80}$/.test(x) ? BigInt(x) : 0n;
+
 /**
  * JSON for comparing declarations, not for display: object keys sorted and addresses lowercased, so the same
  * declaration with its keys in another order, or an address in another casing, compares equal. Array order counts.
@@ -338,15 +348,14 @@ export class Catalog {
   private readonly payers = new Map<string, Payers>();
   /** USDC (atomic units) paid for each entry by payers other than its payTo: its strength within the payTo. */
   private readonly paid = new Map<string, bigint>();
-  /** Strength of entries refused for lack of room, so a real route can earn its place. Not persisted. */
   /**
    * Refused entries: their strength, and the decaying score of each version they were paid with (at most
    * maxAlternatives + 1), so the version that earns the entry its place starts with what it was paid while waiting.
    */
-  private readonly pending = new Map<string, { payTo: string; payers: Payers; paid: bigint; lastPaid: number; versions: Version[] }>();
+  private readonly pending = new Map<string, WaitingEntry>();
   /** The score of each entry's served version. */
   private readonly served = new Map<string, Version>();
-  /** Other versions competing to be served, per entry. Not persisted: a restart favours the one served. */
+  /** Other versions competing to be served, per entry. */
   private readonly alternatives = new Map<string, Alternative[]>();
   /** When each scheme in a served entry's accepts was last paid, so one no longer used is dropped. */
   private readonly schemesPaid = new Map<string, SchemesPaid>();
@@ -374,12 +383,14 @@ export class Catalog {
     if (!existsSync(path)) return;
     // The catalog is rebuilt by paid requests, so an unreadable file is moved aside and the catalog starts empty,
     // rather than stopping every start.
-    type Stored = DiscoveryEntry & { payers?: unknown; payments?: unknown; paid?: unknown; score?: unknown; scoreAt?: unknown; schemesPaid?: unknown };
     let loaded: [string, Stored][];
+    let pending: unknown;
     try {
       const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("the catalog file is not a JSON object");
-      loaded = Object.entries(parsed as Record<string, Stored>);
+      const { pending: waiting, ...entries } = parsed as Record<string, Stored>;
+      pending = waiting;
+      loaded = Object.entries(entries);
     } catch (e) {
       // Each bad file is kept under its own name, so earlier evidence is not replaced.
       const aside = `${path}.corrupt-${new Date(this.clock()).toISOString().replace(/[:.]/g, "-")}`;
@@ -393,7 +404,8 @@ export class Catalog {
       if (moved) this.log({ event: "catalog_load_failed", movedTo: aside, error: logMessage(e) });
       return;
     }
-    const nowIso = new Date(this.clock()).toISOString();
+    const now = this.clock();
+    const nowIso = new Date(now).toISOString();
     let rewritten = false;
     for (const [k, raw] of loaded) {
       // Dropped on load: listings saved before the key held network and payTo ("GET <url>"), which cannot be
@@ -404,7 +416,7 @@ export class Catalog {
       let payers: Payers = new Map();
       let paid = 0n;
       try {
-        const { payers: storedPayers, payments: _legacyCount, paid: storedPaid, score: storedScore, scoreAt: storedScoreAt, schemesPaid: storedSchemes, ...v } = raw;
+        const { payers: storedPayers, payments: _legacyCount, paid: storedPaid, score: storedScore, scoreAt: storedScoreAt, schemesPaid: storedSchemes, alternatives, ...v } = raw;
         const a = v.accepts?.[0];
         if (!a || typeof a.payTo !== "string" || !k.endsWith(` ${a.network} ${a.payTo.toLowerCase()}`)) {
           rewritten = true;
@@ -415,24 +427,25 @@ export class Catalog {
         if (entry && entry.lastUpdated > nowIso) entry.lastUpdated = nowIso;
         if (entry && JSON.stringify(entry) !== JSON.stringify(v)) rewritten = true;
         payers = loadPayers(storedPayers);
-        paid = typeof storedPaid === "string" && /^\d{1,40}$/.test(storedPaid) ? BigInt(storedPaid) : 0n;
-        const valid = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0;
+        paid = storedPaidAmount(storedPaid);
         if (entry) {
-          const at = valid(storedScoreAt) ? Math.min(storedScoreAt, this.clock()) : this.clock();
+          const at = finiteTime(storedScoreAt) ? Math.min(storedScoreAt, now) : now;
+          // A future time would be clamped again at every start, holding the score back from decaying.
+          if (at !== storedScoreAt) rewritten = true;
+          const fp = fingerprint(entry);
           // Entries from before versions were scored start from what was paid for them, at least one sale.
-          this.served.set(k, { fingerprint: fingerprint(entry), score: valid(storedScore) ? storedScore : Math.max(Number(paid), floorOf(entry)), at });
-          // A scheme with no stored time counts as paid when the entry last was.
-          const times = storedSchemes && typeof storedSchemes === "object" ? (storedSchemes as Record<string, unknown>) : {};
-          const last = Date.parse(entry.lastUpdated);
-          const schemesPaid: SchemesPaid = new Map();
-          for (const a of entry.accepts) {
-            const t = Object.hasOwn(times, a.scheme) ? times[a.scheme] : undefined;
-            schemesPaid.set(a.scheme, valid(t) ? Math.min(t, last) : last);
-          }
-          this.schemesPaid.set(k, schemesPaid);
+          this.served.set(k, { fingerprint: fp, score: finiteTime(storedScore) ? storedScore : Math.max(Number(paid), floorOf(entry)), at });
+          const schemes = loadSchemeTimes(entry, storedSchemes);
+          if (!sameSchemeTimes(schemes, storedSchemes)) rewritten = true;
+          this.schemesPaid.set(k, schemes);
+          const { versions, adjusted } = loadVersions(k, alternatives, now, CATALOG_LIMITS.maxAlternatives, fp);
+          const restored = versions.map((v) => ({ ...v, schemesPaid: loadSchemeTimes(v.entry, v.schemesPaid, false) }));
+          if (adjusted || restored.some((v, i) => !sameSchemeTimes(v.schemesPaid, versions[i]!.schemesPaid))) rewritten = true;
+          this.keepAlternatives(k, restored, now);
         }
-        // The earlier format, a list of addresses, is rewritten as counts.
-        if (Array.isArray(storedPayers)) rewritten = true;
+        // Written back as loading keeps it: the earlier format (a list of addresses), a payer the limits drop
+        // or cap, and a total the rules reject.
+        if (!sameStrength(payers, paid, storedPayers, storedPaid)) rewritten = true;
       } catch {
         entry = undefined;
       }
@@ -453,7 +466,8 @@ export class Catalog {
     }
     for (const keys of byPayTo.values()) this.keepStrongest(keys, CATALOG_LIMITS.maxEntriesPerPayTo, "paid");
     this.keepStrongest([...this.entries.keys()], CATALOG_LIMITS.maxEntries, "payers");
-    if (rewritten || this.entries.size !== loaded.length) {
+    const pendingAdjusted = this.loadPending(pending, now);
+    if (rewritten || pendingAdjusted || this.entries.size !== loaded.length) {
       this.generation++;
       try {
         this.flush();
@@ -567,7 +581,7 @@ export class Catalog {
       const earnedSoFar = waiting.versions.find((v) => v.fingerprint === fp);
       const mine = (earnedSoFar ? this.decayed(earnedSoFar, t) : 0) + Number(amount);
       if (waiting.versions.some((v) => v.fingerprint !== fp && this.decayed(v, t) > mine)) {
-        this.remember(key, payTo, payers, paid, t, fp, Number(amount));
+        this.remember(key, payTo, payers, paid, t, entry, fp, Number(amount));
         return rejected("another version of this listing has more recent payments");
       }
     }
@@ -575,13 +589,13 @@ export class Catalog {
       const samePayTo: string[] = [];
       for (const [k, e] of this.entries) if (e.accepts[0]?.payTo.toLowerCase() === payTo) samePayTo.push(k);
       if (samePayTo.length >= CATALOG_LIMITS.maxEntriesPerPayTo && !this.makeRoom(samePayTo, paid, "paid", now.getTime())) {
-        if (who) this.remember(key, payTo, payers, paid, now.getTime(), fp, Number(amount));
+        if (who) this.remember(key, payTo, payers, paid, now.getTime(), entry, fp, Number(amount));
         return rejected("no room for this payTo");
       }
       if (this.entries.size >= CATALOG_LIMITS.maxEntries && !this.makeRoom([...this.entries.keys()], BigInt(strengthOf(payers)), "payers", now.getTime())) {
         // A refusal that adds no strength (a self-payment) leaves nothing to remember, so it cannot crowd out
         // what real routes have earned while they wait.
-        if (who) this.remember(key, payTo, payers, paid, now.getTime(), fp, Number(amount));
+        if (who) this.remember(key, payTo, payers, paid, now.getTime(), entry, fp, Number(amount));
         return rejected("no room in the catalog");
       }
     }
@@ -626,7 +640,7 @@ export class Catalog {
     if (!mine) others.push((mine = { fingerprint: fp, score: 0, at: now, entry, schemesPaid: new Map() }));
     mine.score = this.decayed(mine, now) + amount;
     mine.at = now;
-    mine.entry = withEarlierSchemes(entry, mine.entry ?? entry, mine.schemesPaid, now);
+    mine.entry = withEarlierSchemes(entry, mine.entry, mine.schemesPaid, now);
     const currentScore = this.decayed(current, now);
     if (mine.score > currentScore) {
       // This version takes over; the one it replaces keeps competing.
@@ -655,16 +669,22 @@ export class Catalog {
    * total is over maxPendingKeys, the payTo with the most remembered entries loses its least recently paid one,
    * so flooding from other payTos costs those payTos their own entries first.
    */
-  private remember(key: string, payTo: string, payers: Payers, paid: bigint, now: number, fp: string, amount: number) {
+  private remember(key: string, payTo: string, payers: Payers, paid: bigint, now: number, entry: DiscoveryEntry, fp: string, amount: number) {
     const versions = this.pending.get(key)?.versions ?? [];
     let mine = versions.find((v) => v.fingerprint === fp);
-    if (!mine) versions.push((mine = { fingerprint: fp, score: 0, at: now }));
+    if (!mine) versions.push((mine = { fingerprint: fp, score: 0, at: now, entry }));
     mine.score = this.decayed(mine, now) + amount;
     mine.at = now;
+    mine.entry = entry;
     versions.sort((a, b) => this.decayed(b, now) - this.decayed(a, now));
     versions.length = Math.min(versions.length, CATALOG_LIMITS.maxAlternatives + 1);
     this.pending.delete(key);
     this.pending.set(key, { payTo, payers, paid, lastPaid: now, versions });
+    this.trimPending(payTo);
+    this.changed();
+  }
+
+  private trimPending(payTo: string) {
     const byPayTo = new Map<string, string[]>();
     for (const [k, p] of this.pending) {
       let keys = byPayTo.get(p.payTo);
@@ -691,6 +711,33 @@ export class Catalog {
       }
       this.pending.delete(victim!);
     }
+  }
+
+  private loadPending(stored: unknown, now: number) {
+    if (!Array.isArray(stored)) return stored !== undefined;
+    let adjusted = false;
+    const waiting = new Map<string, WaitingEntry>();
+    for (const row of stored) {
+      if (!row || typeof row.key !== "string" || !finiteTime(row.lastPaid) || this.entries.has(row.key)) continue;
+      const lastPaid = Math.min(row.lastPaid, now);
+      if (lastPaid < now - CATALOG_LIMITS.staleMs) continue;
+      const { versions, adjusted: versionsAdjusted } = loadVersions(row.key, row.versions, lastPaid, CATALOG_LIMITS.maxAlternatives + 1);
+      if (!versions.length) continue;
+      if (lastPaid !== row.lastPaid || versionsAdjusted) adjusted = true;
+      const payTo = versions[0]!.entry.accepts[0]!.payTo.toLowerCase();
+      const payers = loadPayers(row.payers);
+      // A self-payment adds no strength, so it is not remembered here either.
+      payers.delete(payTo);
+      const paid = storedPaidAmount(row.paid);
+      if (!payers.size) continue;
+      if (!sameStrength(payers, paid, row.payers, row.paid)) adjusted = true;
+      waiting.set(row.key, { payTo, payers, paid, lastPaid, versions });
+    }
+    for (const [key, row] of [...waiting].sort(([, a], [, b]) => a.lastPaid - b.lastPaid)) {
+      this.pending.set(key, row);
+      this.trimPending(row.payTo);
+    }
+    return adjusted || this.pending.size !== stored.length;
   }
 
   private put(key: string, entry: DiscoveryEntry, payers: Payers, paid: bigint) {
@@ -752,8 +799,12 @@ export class Catalog {
         removed = true;
       }
     }
+    for (const [k, p] of this.pending) {
+      if (p.lastPaid >= now - CATALOG_LIMITS.staleMs) continue;
+      this.pending.delete(k);
+      removed = true;
+    }
     if (removed) this.changed();
-    for (const [k, p] of this.pending) if (p.lastPaid < now - CATALOG_LIMITS.staleMs) this.pending.delete(k);
   }
 
   /** Of `keys`, keep the `keep` strongest in measure `m` (then most recently paid) and drop the rest. */
@@ -878,13 +929,72 @@ export class Catalog {
   }
 
   private serialize(): string {
-    const out: Record<string, DiscoveryEntry & { payers: Record<string, number>; paid: string; score: number; scoreAt: number; schemesPaid: Record<string, number> }> = {};
+    const out: Record<string, Stored> = {};
     for (const [k, e] of this.entries) {
       const v = this.served.get(k);
-      out[k] = { ...e, payers: Object.fromEntries(this.payers.get(k) ?? []), paid: String(this.paid.get(k) ?? 0n), score: v?.score ?? 0, scoreAt: v?.at ?? 0, schemesPaid: Object.fromEntries(this.schemesPaid.get(k) ?? []) };
+      const alternatives = this.alternatives.get(k)?.map(({ score, at, entry, schemesPaid }) =>
+        ({ score, at, entry, schemesPaid: Object.fromEntries(schemesPaid) }));
+      out[k] = {
+        ...e, payers: Object.fromEntries(this.payers.get(k) ?? []), paid: String(this.paid.get(k) ?? 0n),
+        score: v?.score ?? 0, scoreAt: v?.at ?? 0, schemesPaid: Object.fromEntries(this.schemesPaid.get(k) ?? []), alternatives,
+      };
     }
-    return JSON.stringify(out);
+    const pending = Array.from(this.pending, ([key, row]) => ({
+      key, payers: Object.fromEntries(row.payers), paid: String(row.paid), lastPaid: row.lastPaid,
+      versions: row.versions.map(({ score, at, entry }) => ({ score, at, entry })),
+    }));
+    return JSON.stringify(pending.length ? { ...out, pending } : out);
   }
+}
+
+function loadVersions(key: string, stored: unknown, now: number, limit: number, served?: string) {
+  const versions: (WaitingVersion & Pick<StoredVersion, "schemesPaid">)[] = [];
+  if (!Array.isArray(stored)) return { versions, adjusted: stored !== undefined };
+  let adjusted = false;
+  for (const raw of stored) {
+    if (versions.length >= limit) break;
+    if (!raw?.entry || !finiteTime(raw.score) || !finiteTime(raw.at)) continue;
+    try {
+      const entry = normalize(raw.entry);
+      const accept = entry?.accepts[0];
+      const bazaar = entry?.extensions?.bazaar as { info?: { input?: { method?: string } } } | undefined;
+      const method = bazaar?.info?.input?.method ?? "GET";
+      if (!entry || !accept || !/^0x[0-9a-f]{40}$/i.test(accept.payTo) ||
+          key !== `${method} ${entry.resource} ${accept.network} ${accept.payTo.toLowerCase()}`) continue;
+      const fp = fingerprint(entry);
+      if (fp === served || versions.some((v) => v.fingerprint === fp)) continue;
+      if (Date.parse(entry.lastUpdated) > now) entry.lastUpdated = new Date(now).toISOString();
+      const at = Math.min(raw.at, now);
+      if (at !== raw.at || JSON.stringify(entry) !== JSON.stringify(raw.entry)) adjusted = true;
+      versions.push({ entry, fingerprint: fp, score: raw.score, at, schemesPaid: raw.schemesPaid });
+    } catch {
+      // A malformed version must not prevent valid listings from loading.
+    }
+  }
+  return { versions, adjusted: adjusted || versions.length !== stored.length };
+}
+
+/**
+ * Whether the saved scheme times are the ones loading kept, so a time it clamped, or a scheme it added or
+ * dropped, is written back at once. Compared by value: the restored order follows the entry's accepts, which
+ * is not the order the times were saved in.
+ */
+function sameSchemeTimes(times: SchemesPaid, stored: unknown): boolean {
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) return false;
+  const saved = stored as Record<string, unknown>;
+  return Object.keys(saved).length === times.size && [...times].every(([scheme, at]) => saved[scheme] === at);
+}
+
+function loadSchemeTimes(entry: DiscoveryEntry, stored: unknown, assumePaid = true): SchemesPaid {
+  const times = stored && typeof stored === "object" ? stored as Record<string, unknown> : {};
+  const last = Date.parse(entry.lastUpdated);
+  const result: SchemesPaid = new Map();
+  for (const { scheme } of entry.accepts) {
+    const at = Object.hasOwn(times, scheme) ? times[scheme] : undefined;
+    if (finiteTime(at)) result.set(scheme, Math.min(at, last));
+    else if (assumePaid) result.set(scheme, last);
+  }
+  return result;
 }
 
 function strengthOf(payers: Payers | undefined): number {
@@ -904,6 +1014,18 @@ function addPayer(payers: Payers, who: string | undefined): Payers {
 }
 
 /** Stored payers: `{ address: count }`, or the earlier list of addresses (one payment each). Anything else is dropped. */
+/**
+ * Whether the saved strength is the one loading kept, so a payer the limits drop or cap, a payer that adds no
+ * strength, and a total the rules reject are written back at once. Compared by value: the payers keep the order
+ * they were saved in.
+ */
+function sameStrength(payers: Payers, paid: bigint, storedPayers: unknown, storedPaid: unknown): boolean {
+  if (!storedPayers || typeof storedPayers !== "object" || Array.isArray(storedPayers)) return false;
+  const saved = storedPayers as Record<string, unknown>;
+  return storedPaid === String(paid) && Object.keys(saved).length === payers.size &&
+    [...payers].every(([payer, payments]) => saved[payer] === payments);
+}
+
 function loadPayers(stored: unknown): Payers {
   const out: Payers = new Map();
   const pairs: [unknown, unknown][] = Array.isArray(stored)

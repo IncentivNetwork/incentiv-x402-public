@@ -88,7 +88,7 @@ kubectl -n x402 get deployment facilitator \
 
 Dispatch **Deploy facilitator** from `main` with the target tag, `rollback` set to `true`, and the inspected value in `rollback_from`. The workflow checks that the Deployment UID and generation still match. If either differs, inspect the new release before dispatching another rollback.
 
-Release and rollback commits must include `c81d10f`, the release baseline with durable submission recovery and the publication fixes. Check rollback compatibility using a staging copy of the current data before rolling back. When changing the persisted format, verify that supported rollback versions can read and preserve the new data. If they cannot, plan a migration that keeps settlement records intact and update the workflow's release baseline before enabling the new format in production.
+Release and rollback commits must include `c81d10f`, the release baseline with durable submission recovery and the publication fixes. Check rollback compatibility using a staging copy of the current data before rolling back. When changing the persisted format, verify that supported rollback versions can read and preserve the new data. If they cannot, plan a migration that keeps settlement records intact and update the workflow's release baseline before enabling the new format in production. The discovery catalog is exempt: paid requests rebuild it, and what an older release drops from `catalog.json` is named under [Discovery](#discovery).
 
 ## Publish the npm package
 
@@ -113,6 +113,8 @@ Restrict the GitHub `npm` environment to the branch `main` and tags `v*`. In the
 Discovery is optional and off by default; set `DISCOVERY=on` to enable it. With it off, the facilitator keeps no catalog and does not read or write `catalog.json`, `/discovery/*` answers 404, `/supported` does not list `bazaar`, and `/settle` sends no `EXTENSION-RESPONSES` header.
 
 Upgrading a deployment that served discovery before it became optional: set `DISCOVERY=on` to keep it. With it off, an existing `catalog.json` stays in the data directory unused and can be deleted; if discovery is switched on later, the file is loaded again and its entries go through the current rules.
+
+`catalog.json` holds the competition as well as the listings: up to two other versions of each listing, and the routes waiting for room with up to three versions each. A version is a whole listing, at most 8,192 characters, and a character takes up to three bytes in UTF-8, so at the catalog's limits (2,000 listings and 2,000 waiting routes) the file approaches 100 MB of ASCII listings and about three times that where the text is not Latin. It is read whole at start and written whole on every save, and a save keeps the new copy beside the old one until it renames, with a flush at exit able to add a third. Size the data volume for about three times the file, and for the start-up and save time; keep room for `settled.json` beside it, because writes that fail there refuse or retry settles, as `store_error` above describes. Rolling back to a release that saved the listings alone is safe and needs no migration: it reads the file, keeps every listing and drops the waiting routes and the competing versions, which later payments earn again.
 
 With discovery on, a resource is cataloged when a payment for it settles successfully and its route declared Bazaar discovery info (`declareDiscoveryExtension`). There is no manual registration. The merchant sees the outcome in the facilitator's `EXTENSION-RESPONSES` header: `bazaar.status` is `success` or `rejected`.
 

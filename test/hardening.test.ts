@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import test, { type TestContext } from "node:test";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2377,8 +2377,31 @@ test("user operations: a resend refused while the first copy is queued at the bu
   }
 });
 
-test("a refused entry is admitted by a payment for its strongest version, which then keeps its place", () => {
-  const c = new Catalog(undefined, () => Date.parse("2026-11-20T00:00:00Z"));
+/**
+ * A catalog on disk for one test: the limits it lowers, the catalogs it opened and its directory are undone in
+ * that order, because a test's after-hooks run in the order they were registered and stop at the first failure.
+ * Flushing before the directory goes keeps a save still falling due from writing the directory back, whether the
+ * test passed or an assertion threw.
+ */
+const catalogOnDisk = (t: TestContext, prefix: string, limits: Partial<typeof CATALOG_LIMITS> = {}) => {
+  // The directory is made first: a limit lowered before it fails would stay lowered for every later test.
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const path = join(dir, "catalog.json");
+  const saved = { ...CATALOG_LIMITS };
+  Object.assign(CATALOG_LIMITS, limits);
+  const opened: Catalog[] = [];
+  t.after(() => Object.assign(CATALOG_LIMITS, saved));
+  // flush() clears the timer before it writes, so a write that fails still leaves no save falling due, and a
+  // file system that refuses it must not fail the test or keep the directory.
+  t.after(() => { for (const c of opened) { try { c.flush(); } catch { /* the timer is already cleared */ } } });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { path, open: (clock: () => number) => { const c = new Catalog(path, clock); opened.push(c); return c; } };
+};
+
+test("a refused entry and its competing version scores survive restarts", (t) => {
+  const { open } = catalogOnDisk(t, "x402-waiting-");
+  const clock = () => Date.parse("2026-11-20T00:00:00Z");
+  let c = open(clock);
   for (let i = 0; i < CATALOG_LIMITS.maxEntriesPerPayTo; i++) {
     assert.equal(c.record(payload(`https://junk.example/${i}`) as never, { ...req(), amount: "10" }, undefined, addr(1 + i)).status, "success");
   }
@@ -2392,11 +2415,229 @@ test("a refused entry is admitted by a payment for its strongest version, which 
   assert.equal(c.list({ payTo: merchant, limit: 100 }).items.some((e) => e.resource === url), false, "nothing was pushed out for it");
   // B is paid 7 more times while waiting (8 in all), each refused while A has earned more.
   for (let i = 1; i < 8; i++) assert.equal(c.record(payload(url, b) as never, req(), undefined, addr(2000 + i)).status, "rejected");
+  c.flush();
+  c = open(clock);
   // A's next payment gets it in, with what it earned (11).
   assert.equal(c.record(payload(url) as never, req(), undefined, addr(1010)).status, "success");
+  c.flush();
+  c = open(clock);
   // B keeps competing from the 8 it earned while waiting: it takes over on its 4th payment after admission (12 > 11).
   const outcomes = [0, 1, 2, 3].map((i) => c.record(payload(url, b) as never, req(), undefined, addr(3000 + i)).status);
   assert.deepEqual(outcomes, ["rejected", "rejected", "rejected", "success"]);
+});
+
+test("catalog restart preserves totals larger than one payment", (t) => {
+  const { open } = catalogOnDisk(t, "x402-large-totals-", { maxEntriesPerPayTo: 1 });
+  const clock = () => Date.parse("2026-11-20T00:00:00Z");
+  const quote = { ...req(), amount: "9".repeat(40) };
+  let catalog = open(clock);
+  const sale = (name: string, payer: number) =>
+    catalog.record(payload(`https://api.example.com/${name}`) as never, quote, undefined, addr(payer));
+  for (let i = 1; i <= 3; i++) assert.equal(sale("incumbent", i).status, "success");
+  for (let i = 4; i <= 5; i++) assert.equal(sale("waiting", i).rejectedReason, "no room for this payTo");
+  catalog.flush();
+  catalog = open(clock);
+  assert.equal(sale("waiting", 6).rejectedReason, "no room for this payTo");
+  assert.equal(sale("waiting", 7).status, "success");
+});
+
+test("expired waiting listings are removed from disk when the catalog reopens", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-expired-waiting-", { maxEntriesPerPayTo: 1 });
+  const initial = Date.parse("2026-11-20T00:00:00Z");
+  let now = initial;
+  const clock = () => now;
+  const catalog = open(clock);
+  const quote = req();
+  assert.equal(catalog.record(payload("https://api.example.com/incumbent") as never, quote, undefined, addr(15)).status, "success");
+  assert.equal(catalog.record(payload("https://api.example.com/waiting") as never, quote, undefined, addr(16)).status, "rejected");
+  catalog.flush();
+  assert.ok(JSON.parse(readFileSync(path, "utf8")).pending);
+  now += CATALOG_LIMITS.staleMs + 1;
+  const reopened = open(clock);
+  assert.equal(reopened.list({}).pagination.total, 1);
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).pending, undefined);
+  now = initial;
+  assert.equal(open(clock).record(payload("https://api.example.com/waiting") as never, quote, undefined, addr(16)).status, "rejected");
+});
+
+test("a refusal is saved when it is the only change since the last write", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-refusal-saved-", { maxEntriesPerPayTo: 1 });
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const clock = () => now;
+  const catalog = open(clock);
+  const waiting = payload("https://api.example.com/waiting");
+  assert.equal(catalog.record(payload("https://api.example.com/listed") as never, { ...req(), amount: "10" }, undefined, addr(41)).status, "success");
+  catalog.flush();
+  // A full catalog can go hours with nothing to save but refusals, each one strength a waiting route earned.
+  assert.equal(catalog.record(waiting as never, { ...req(), amount: "6" }, undefined, addr(42)).rejectedReason, "no room for this payTo");
+  catalog.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending?: { paid: string }[] };
+  assert.equal(saved.pending?.[0]?.paid, "6", "the refusal was written on its own");
+  // The waiting route keeps what it earned, so its next payment is enough to take the slot (12 > 10).
+  assert.equal(open(clock).record(waiting as never, { ...req(), amount: "6" }, undefined, addr(43)).status, "success");
+});
+
+test("a waiting route that goes stale while the facilitator runs is dropped from disk", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-stale-waiting-", { maxEntriesPerPayTo: 1 });
+  let now = Date.parse("2026-11-20T00:00:00Z");
+  const catalog = open(() => now);
+  assert.equal(catalog.record(payload("https://api.example.com/listed") as never, { ...req(), amount: "10" }, undefined, addr(44)).status, "success");
+  assert.equal(catalog.record(payload("https://api.example.com/waiting") as never, req(), undefined, addr(45)).rejectedReason, "no room for this payTo");
+  catalog.flush();
+  assert.ok((JSON.parse(readFileSync(path, "utf8")) as { pending?: unknown }).pending, "the refusal is on disk");
+  now += CATALOG_LIMITS.staleMs + 1;
+  catalog.list({});
+  catalog.flush();
+  assert.equal((JSON.parse(readFileSync(path, "utf8")) as { pending?: unknown }).pending, undefined);
+});
+
+test("catalog rewrites retained versions whose saved fields need normalization", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-normalized-versions-", { maxEntriesPerPayTo: 1 });
+  let now = Date.now();
+  const clock = () => now;
+  const catalog = open(clock);
+  const incumbent = payload("https://api.example.com/incumbent");
+  assert.equal(catalog.record(incumbent as never, { ...req(), amount: "3" }, undefined, addr(15)).status, "success");
+  assert.equal(catalog.record(incumbent as never, req(), undefined, addr(16)).status, "rejected");
+  assert.equal(catalog.record(payload("https://api.example.com/waiting") as never, req(), undefined, addr(17)).status, "rejected");
+  catalog.flush();
+
+  type SavedVersion = { at: number; entry: { lastUpdated: string; description: string } };
+  const incumbentKey = `GET ${incumbent.resource.url} ${req().network} ${merchant.toLowerCase()}`;
+  const read = () => JSON.parse(readFileSync(path, "utf8")) as
+    Record<string, { alternatives: SavedVersion[] }> & { pending: { versions: SavedVersion[] }[] };
+  const saved = read();
+  const versions = () => {
+    const current = read();
+    return [current[incumbentKey]!.alternatives[0]!, current.pending[0]!.versions[0]!];
+  };
+  for (const version of [saved[incumbentKey]!.alternatives[0]!, saved.pending[0]!.versions[0]!]) {
+    version.at = now + CATALOG_LIMITS.versionHalfLifeMs;
+    version.entry.lastUpdated = new Date(version.at).toISOString();
+    version.entry.description = "Updated\nforecast";
+  }
+  writeFileSync(path, JSON.stringify(saved));
+  open(clock);
+  for (const { at, entry } of versions()) {
+    assert.equal(at, now);
+    assert.equal(entry.lastUpdated, new Date(now).toISOString());
+    assert.equal(entry.description, "Updated forecast");
+  }
+  const adjustedAt = now;
+  now += 2_000;
+  open(clock);
+  assert.ok(versions().every(({ at }) => at === adjustedAt));
+});
+
+test("reopening the catalog saves each field it corrects on served, competing and waiting rows, once", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-clamped-versions-", { maxEntriesPerPayTo: 1 });
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const clock = () => now;
+  const other = bazaar();
+  other.info.output = { type: "json", example: { other: true } };
+  const catalog = open(clock);
+  assert.equal(catalog.record(payload("https://api.example.com/listed") as never, req(), undefined, addr(21)).status, "success");
+  assert.equal(catalog.record(payload("https://api.example.com/listed", other) as never, req(), undefined, addr(22)).status, "rejected");
+  assert.equal(catalog.record(payload("https://api.example.com/waiting") as never, req(), undefined, addr(23)).status, "rejected");
+  catalog.flush();
+  const clean = readFileSync(path, "utf8");
+  const key = Object.keys(JSON.parse(clean)).find((k) => k !== "pending")!;
+  // A time from a clock that ran a day ahead, a payer count over the limit, a total the rules reject.
+  const ahead = now + 24 * 60 * 60 * 1000;
+  type Strength = { paid: string; payers: Record<string, number> };
+  type Saved = Record<string, Strength & { scoreAt: number; schemesPaid: Record<string, number>; alternatives: { at: number; entry: { lastUpdated: string }; schemesPaid: Record<string, number> }[] }> &
+    { pending: (Strength & { lastPaid: number; versions: { at: number }[] })[] };
+  const aheadIso = new Date(ahead).toISOString();
+  const capped = CATALOG_LIMITS.maxPaymentsPerPayer;
+  // Each case spoils one saved field and reads it back: [name, holder, field, saved value, value after loading].
+  const cases: [string, (saved: Saved) => { [k: string]: unknown }, string, unknown, unknown][] = [
+    ["served scoreAt", (saved) => saved[key]!, "scoreAt", ahead, now],
+    ["served scheme time", (saved) => saved[key]!.schemesPaid, "incentiv-eoa-tx", ahead, now],
+    ["served payments by one payer", (saved) => saved[key]!.payers, addr(21), capped + 5, capped],
+    ["served total", (saved) => saved[key]!, "paid", "-1", "0"],
+    ["competing at", (saved) => saved[key]!.alternatives[0]!, "at", ahead, now],
+    ["competing lastUpdated", (saved) => saved[key]!.alternatives[0]!.entry, "lastUpdated", aheadIso, new Date(now).toISOString()],
+    ["competing scheme time", (saved) => saved[key]!.alternatives[0]!.schemesPaid, "incentiv-eoa-tx", ahead, now],
+    ["waiting at", (saved) => saved.pending[0]!.versions[0]!, "at", ahead, now],
+    ["waiting lastPaid", (saved) => saved.pending[0]!, "lastPaid", ahead, now],
+    ["waiting payments by one payer", (saved) => saved.pending[0]!.payers, addr(23), capped + 5, capped],
+    ["waiting total", (saved) => saved.pending[0]!, "paid", "-1", "0"],
+  ];
+  for (const [name, holder, field, later, clamped] of cases) {
+    const saved = JSON.parse(clean) as Saved;
+    holder(saved)[field] = later;
+    writeFileSync(path, JSON.stringify(saved));
+    open(clock);
+    assert.equal(holder(JSON.parse(readFileSync(path, "utf8")) as Saved)[field], clamped, name);
+    const file = statSync(path).ino;
+    open(clock);
+    assert.equal(statSync(path).ino, file, `${name}: a clean file is not rewritten`);
+  }
+});
+
+test("a waiting route saved under the key of another listing is dropped", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-waiting-key-", { maxEntriesPerPayTo: 1 });
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const clock = () => now;
+  const catalog = open(clock);
+  const waiting = payload("https://api.example.com/waiting");
+  assert.equal(catalog.record(payload("https://api.example.com/listed") as never, { ...req(), amount: "10" }, undefined, addr(61)).status, "success");
+  assert.equal(catalog.record(waiting as never, { ...req(), amount: "6" }, undefined, addr(62)).rejectedReason, "no room for this payTo");
+  catalog.flush();
+  // The strength stays under the waiting route's key, but the version saved with it declares another resource:
+  // a listing's own payment would otherwise be rejected forever by a version it cannot outscore.
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { versions: { entry: { resource: string } }[] }[] };
+  saved.pending[0]!.versions[0]!.entry.resource = "https://api.example.com/elsewhere";
+  writeFileSync(path, JSON.stringify(saved));
+  const reopened = open(clock);
+  assert.equal((JSON.parse(readFileSync(path, "utf8")) as { pending?: unknown }).pending, undefined, "the row is dropped from disk");
+  // Nothing was carried over, so the next payment starts from its own amount alone (6 is not over 10).
+  assert.equal(reopened.record(waiting as never, { ...req(), amount: "6" }, undefined, addr(63)).rejectedReason, "no room for this payTo");
+});
+
+test("a waiting route keeps the payers that count across the catalog over a restart", (t) => {
+  const { open } = catalogOnDisk(t, "x402-waiting-payers-", { maxEntries: 1 });
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const clock = () => now;
+  const catalog = open(clock);
+  const other = addr(9);
+  const waiting = payload("https://api.other.example/forecast", bazaar(), other);
+  // The one slot in the catalog is held by a listing two payers paid for; across the catalog, strength is the
+  // payer count, so the waiting route needs a third payer, and a tie keeps the listing.
+  for (const payer of [51, 52]) assert.equal(catalog.record(payload("https://api.example.com/incumbent") as never, req(), undefined, addr(payer)).status, "success");
+  for (const payer of [53, 54]) assert.equal(catalog.record(waiting as never, req(other), undefined, addr(payer)).rejectedReason, "no room in the catalog");
+  catalog.flush();
+  const reopened = open(clock);
+  assert.equal(reopened.record(waiting as never, req(other), undefined, addr(55)).status, "success");
+  assert.equal(reopened.list({ payTo: other, limit: 10 }).items.length, 1);
+});
+
+test("a saved catalog reopens without a rewrite when a listing was paid with both schemes", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-both-schemes-");
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const clock = () => now;
+  const other = bazaar();
+  other.info.output = { type: "json", example: { other: true } };
+  const userop = { ...req(), scheme: "incentiv-userop", extra: { entryPoint: MAINNET.entryPoint } };
+  const url = "https://api.example.com/listed";
+  const catalog = open(clock);
+  // The served and the competing version are each paid with the EOA scheme first and the user operation last, so
+  // their scheme times are saved in the order they were paid, and the accepts loading reads them from list the
+  // latest sale's scheme first.
+  assert.equal(catalog.record(payload(url) as never, req(), undefined, addr(31)).status, "success");
+  assert.equal(catalog.record(payload(url) as never, userop, undefined, addr(32)).status, "success");
+  assert.equal(catalog.record(payload(url, other) as never, req(), undefined, addr(33)).status, "rejected");
+  assert.equal(catalog.record(payload(url, other) as never, userop, undefined, addr(34)).status, "rejected");
+  catalog.flush();
+  type Saved = Record<string, { accepts: { scheme: string }[]; schemesPaid: Record<string, number>; alternatives: { schemesPaid: Record<string, number> }[] }>;
+  const saved = JSON.parse(readFileSync(path, "utf8")) as Saved;
+  const key = Object.keys(saved).find((k) => k !== "pending")!;
+  assert.deepEqual(saved[key]!.accepts.map((a) => a.scheme), ["incentiv-userop", "incentiv-eoa-tx"]);
+  assert.deepEqual(Object.keys(saved[key]!.schemesPaid), ["incentiv-eoa-tx", "incentiv-userop"]);
+  assert.deepEqual(Object.keys(saved[key]!.alternatives[0]!.schemesPaid), ["incentiv-eoa-tx", "incentiv-userop"]);
+  const file = statSync(path).ino;
+  open(clock);
+  assert.equal(statSync(path).ino, file, "a saved time in another order than the accepts is not a correction");
 });
 
 test("competing versions are bounded, for listed and for refused entries", () => {
