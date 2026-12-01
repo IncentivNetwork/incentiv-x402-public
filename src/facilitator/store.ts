@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SettleResponse } from "@x402/core/types";
 import type { Hex } from "viem";
@@ -34,6 +34,7 @@ export const NONCE_USED_GRACE_MS = 2 * 60 * 1000;
  */
 const pinnedAt = (now: number) => now + RESULT_TTL_MS - CLAIM_TTL_MS;
 
+/** Hashes are case insensitive and must be nonempty. */
 export interface SettledStore {
   get(hash: string): SettleResponse | undefined;
   set(hash: string, result: SettleResponse): void;
@@ -58,6 +59,12 @@ export function settlementStore(store: SettledStore = new MemoryStore()): Settle
   return store;
 }
 
+function storeKey(hash: string): string {
+  const key = hash.toLowerCase();
+  if (!key) throw new TypeError("Settlement hash must not be empty");
+  return key;
+}
+
 /**
  * Results and claims count after a successful save. A failed grace reset still invalidates the old
  * observation in memory so a later retry must persist a new observation before it can finalize.
@@ -69,10 +76,10 @@ export class MemoryStore implements SettledStore {
   protected readonly settledAt = new Map<string, number>(); // hash -> time the result was recorded (ms)
   protected readonly operationCheckpoints = new Map<string, OperationCheckpoint>();
   get(hash: string) {
-    return this.results.get(hash.toLowerCase());
+    return this.results.get(storeKey(hash));
   }
   set(hash: string, result: SettleResponse) {
-    const k = hash.toLowerCase();
+    const k = storeKey(hash);
     const claimedAt = this.claims.get(k);
     const previous = this.results.get(k);
     const previousAt = this.settledAt.get(k);
@@ -85,7 +92,7 @@ export class MemoryStore implements SettledStore {
     this.submitted.delete(k);
     this.operationCheckpoints.delete(k);
     try {
-      this.save();
+      this.save(k);
     } catch (e) {
       if (previous === undefined) this.results.delete(k);
       else this.results.set(k, previous);
@@ -110,12 +117,12 @@ export class MemoryStore implements SettledStore {
     this.saveClaim(hash, true);
   }
   private saveClaim(hash: string, submitted: boolean) {
-    const k = hash.toLowerCase();
+    const k = storeKey(hash);
     this.prune();
     if (this.submitted.has(k)) {
       // A resend keeps the claim's lifetime but still writes it: a failed release whose undo failed too may have left a
       // file without the claim, and the payment must not be submitted again on a claim the file does not hold.
-      this.save();
+      this.save(k);
       return;
     }
     const before = this.claims.get(k);
@@ -123,7 +130,7 @@ export class MemoryStore implements SettledStore {
     this.claims.set(k, submitted ? pinnedAt(now) : now);
     if (submitted) this.submitted.set(k, null);
     try {
-      this.save();
+      this.save(k);
     } catch (e) {
       this.submitted.delete(k);
       if (before === undefined) this.claims.delete(k);
@@ -134,21 +141,21 @@ export class MemoryStore implements SettledStore {
     }
   }
   isClaimed(hash: string) {
-    const at = this.claims.get(hash.toLowerCase());
+    const at = this.claims.get(storeKey(hash));
     return at !== undefined && Date.now() - at < CLAIM_TTL_MS;
   }
   isSubmitted(hash: string) {
-    return this.isClaimed(hash) && this.submitted.has(hash.toLowerCase());
+    return this.isClaimed(hash) && this.submitted.has(storeKey(hash));
   }
   nonceUsedPastGrace(hash: string, used: boolean, now: number) {
-    const k = hash.toLowerCase();
+    const k = storeKey(hash);
     const at = this.submitted.get(k);
     if (at === undefined || !this.isClaimed(k)) return false;
     const next = used ? (at ?? now) : null;
     if (next !== at) {
       this.submitted.set(k, next);
       try {
-        this.save();
+        this.save(k);
       } catch (e) {
         if (used) this.submitted.set(k, at);
         throw e;
@@ -157,16 +164,16 @@ export class MemoryStore implements SettledStore {
     return next !== null && now - next >= NONCE_USED_GRACE_MS;
   }
   getOperationCheckpoint(hash: string) {
-    return this.isSubmitted(hash) ? this.operationCheckpoints.get(hash.toLowerCase()) : undefined;
+    return this.isSubmitted(hash) ? this.operationCheckpoints.get(storeKey(hash)) : undefined;
   }
   saveOperationCheckpoint(hash: string, checkpoint: OperationCheckpoint) {
-    const key = hash.toLowerCase();
+    const key = storeKey(hash);
     this.prune();
     if (!this.isSubmitted(key)) return;
     const before = this.operationCheckpoints.get(key);
     this.operationCheckpoints.set(key, checkpoint);
     try {
-      this.save();
+      this.save(key);
     } catch (e) {
       if (before) this.operationCheckpoints.set(key, before);
       else this.operationCheckpoints.delete(key);
@@ -174,23 +181,25 @@ export class MemoryStore implements SettledStore {
     }
   }
   /** Drops expired claims and old results from memory; the next write drops them from the file. */
-  protected prune() {
+  protected prune(onClaimRemoved?: (hash: string) => void, onResultRemoved?: (hash: string) => void) {
     const now = Date.now();
     for (const [k, at] of this.claims) {
       if (at > now - CLAIM_TTL_MS) continue;
       this.claims.delete(k);
       this.submitted.delete(k);
       this.operationCheckpoints.delete(k);
+      onClaimRemoved?.(k);
     }
     for (const [k, at] of this.settledAt) {
       if (at <= now - RESULT_TTL_MS) {
         this.settledAt.delete(k);
         this.results.delete(k);
+        onResultRemoved?.(k);
       }
     }
   }
   release(hash: string) {
-    const k = hash.toLowerCase();
+    const k = storeKey(hash);
     const at = this.claims.get(k);
     if (at === undefined) return;
     const nonceUsedAt = this.submitted.get(k);
@@ -199,7 +208,7 @@ export class MemoryStore implements SettledStore {
     this.submitted.delete(k);
     this.operationCheckpoints.delete(k);
     try {
-      this.save();
+      this.save(k);
     } catch (e) {
       this.claims.set(k, at);
       if (nonceUsedAt !== undefined) this.submitted.set(k, nonceUsedAt);
@@ -208,7 +217,12 @@ export class MemoryStore implements SettledStore {
       throw e;
     }
   }
-  protected save() {}
+  /**
+   * Persist the named entry and any expired entries removed by prune(); without a hash, persist the whole state.
+   * FileStore appends a named update unless a snapshot is needed. Overrides must forward the hash to
+   * super.save(hash); calling super.save() intentionally writes a snapshot, including during failure recovery.
+   */
+  protected save(_hash?: string) {}
   /**
    * Writes the restored results and claims again after a failed save: a file store replaces its file before it syncs
    * the directory, so the file may hold the update the caller is told failed. Grace observations restart on load, and
@@ -245,6 +259,36 @@ function encodeCheckpoint(checkpoint: OperationCheckpoint): StoredCheckpoint {
   return { head: block(checkpoint.head), next: checkpoint.next && block(checkpoint.next), earliest: String(checkpoint.earliest) };
 }
 
+type Snapshot = {
+  settled?: Record<string, SettleResponse>;
+  settledAt?: Record<string, number>;
+  claims?: string[] | Record<string, number>;
+  submitted?: Record<string, number | null>;
+  operationCheckpoints?: Record<string, StoredCheckpoint>;
+} & Record<string, unknown>;
+
+type JournalUpdate = {
+  hash: string;
+  prunedClaims?: string[];
+  prunedResults?: string[];
+  result?: SettleResponse;
+  settledAt?: number;
+  claimedAt?: number;
+  submitted?: number | null;
+  checkpoint?: StoredCheckpoint;
+};
+
+const JOURNAL_HEADER = Buffer.from("incentiv-x402-settled-v1\n");
+const decodeUtf8 = new TextDecoder("utf-8", { fatal: true });
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const isHash = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value === value.toLowerCase();
+const isHashList = (value: unknown): value is string[] => Array.isArray(value) && value.every(isHash);
+const isResult = (result: unknown) => isRecord(result) && typeof result.success === "boolean";
+const isStoredResult = (result: unknown, at: unknown) => isResult(result) && Number.isFinite(at);
+const MIN_COMPACTION_UPDATES = 1_024;
+
 function readStoreFile(path: string): Buffer | undefined {
   try {
     return readFileSync(path);
@@ -255,35 +299,99 @@ function readStoreFile(path: string): Buffer | undefined {
   }
 }
 
-/**
- * A JSON file, rewritten atomically on each change and synced to disk before the rename, so a power loss leaves
- * either the old file or the new one. Enough for the single facilitator process.
- */
+/** A synced snapshot followed by one append per update. Requires one writer with exclusive access to the path. */
 export class FileStore extends MemoryStore {
+  private readonly prunedClaims = new Set<string>();
+  private readonly prunedResults = new Set<string>();
+  private journalBytes = 0;
+  private updates = 0;
+  private tornTail = false;
+  private needsSnapshot = true;
   private ancestorsSynced = false;
-  constructor(private readonly path: string) {
+  private initialized = false;
+  private missingReported = false;
+
+  constructor(private readonly path: string, private readonly log?: (line: Record<string, unknown>) => void) {
     super();
     const file = readStoreFile(path);
     if (file === undefined) return;
-    // A loaded claim lets a payment be submitted without another write, so its entries must be durable first.
+    this.initialized = true;
+    const journal = file.subarray(0, JOURNAL_HEADER.length).equals(JOURNAL_HEADER);
+    // A loaded claim lets a payment be submitted without another write. A previous process may have stopped after an
+    // append and before its sync, or after publishing a snapshot and before syncing its rename.
+    syncStoreFile(path, journal);
     this.syncStorePath();
-    const data = JSON.parse(file.toString("utf8")) as {
-      settled?: Record<string, SettleResponse>;
-      settledAt?: Record<string, number>;
-      claims?: string[] | Record<string, number>;
-      submitted?: Record<string, number | null>;
-      operationCheckpoints?: Record<string, StoredCheckpoint>;
-    } & Record<string, unknown>;
+    const loadedAt = Date.now();
+    if (journal) {
+      const snapshotEnd = file.indexOf(0x0a, JOURNAL_HEADER.length);
+      if (snapshotEnd < 0) throw new Error("Settlement journal has an incomplete snapshot");
+      this.needsSnapshot = false;
+      const lastCompleteEnd = file.lastIndexOf(0x0a);
+      const readLine = (start: number, end: number, line: number, load: (text: string) => void) => {
+        try {
+          load(decodeUtf8.decode(file.subarray(start, end)));
+        } catch (cause) {
+          const last = end === lastCompleteEnd ? " (last complete line)" : "";
+          const message = cause instanceof Error ? cause.message : String(cause);
+          throw new Error(`Cannot read settlement journal ${path} at line ${line}${last}: ${message}`, { cause });
+        }
+      };
+      readLine(JOURNAL_HEADER.length, snapshotEnd, 2, (text) => {
+        const snapshot: unknown = JSON.parse(text);
+        if (!isRecord(snapshot) || !["settled", "settledAt", "claims", "submitted", "operationCheckpoints"].every((key) => isRecord(snapshot[key]))) {
+          throw new Error("Settlement journal contains an invalid snapshot");
+        }
+        this.loadSnapshot(snapshot as Snapshot, loadedAt, true);
+      });
+      // Ignore an incomplete trailing append. Validate and decode complete records by byte offset.
+      let start = snapshotEnd + 1;
+      let line = 3;
+      for (let end = file.indexOf(0x0a, start); end !== -1; end = file.indexOf(0x0a, start)) {
+        readLine(start, end, line++, (text) => this.loadUpdate(text, loadedAt));
+        start = end + 1;
+      }
+      this.journalBytes = start;
+      this.tornTail = start < file.length;
+    } else {
+      const snapshot: unknown = JSON.parse(decodeUtf8.decode(file));
+      if (!isRecord(snapshot)) throw new Error("Settlement store contains an invalid snapshot");
+      this.loadSnapshot(snapshot as Snapshot, loadedAt);
+    }
+    this.prune();
+  }
+
+  private loadSnapshot(data: Snapshot, loadedAt: number, journal = false) {
+    for (const key of ["settled", "settledAt", "submitted", "operationCheckpoints"]) {
+      if (Object.hasOwn(data, key) && !isRecord(data[key])) {
+        throw new Error(`Settlement store contains an invalid snapshot map: ${key}`);
+      }
+    }
+    if (Object.hasOwn(data, "claims") && !isRecord(data.claims) && !Array.isArray(data.claims)) {
+      throw new Error("Settlement store contains an invalid snapshot map: claims");
+    }
     // Earlier versions stored the results map at the top level.
     const settled = (data.settled ?? (data.claims ? {} : data)) as Record<string, SettleResponse>;
+    const claims = Array.isArray(data.claims) ? data.claims.map((k) => [k, loadedAt] as const) : Object.entries(data.claims ?? {});
+    if (![settled, data.settledAt, data.submitted, data.operationCheckpoints].every((map) =>
+      Object.keys(map ?? {}).every(isHash)) || !claims.every(([hash]) => isHash(hash))) {
+      throw new Error("Settlement store contains an invalid snapshot hash");
+    }
+    if (journal && Object.keys(data.settledAt ?? {}).some((hash) => !Object.hasOwn(settled, hash))) {
+      throw new Error("Settlement journal contains an invalid snapshot result timestamp");
+    }
+    if (journal && (claims.some(([, at]) => !Number.isFinite(at)) ||
+        Object.entries(data.submitted ?? {}).some(([hash, at]) =>
+          !Object.hasOwn(data.claims ?? {}, hash) || (at !== null && !Number.isFinite(at))) ||
+        Object.keys(data.operationCheckpoints ?? {}).some((hash) => !Object.hasOwn(data.submitted ?? {}, hash)))) {
+      throw new Error("Settlement journal contains invalid snapshot claim metadata");
+    }
     // Results from before timestamps were kept count as recorded now, so they are kept for a full RESULT_TTL_MS.
-    const loadedAt = Date.now();
     for (const [k, v] of Object.entries(settled)) {
-      this.results.set(k, v);
       const at = data.settledAt?.[k];
+      if (!isResult(v) || (journal && !Number.isFinite(at))) throw new Error("Settlement store contains an invalid snapshot result");
+      this.results.set(k, v);
       this.settledAt.set(k, typeof at === "number" && Number.isFinite(at) ? at : loadedAt);
     }
-    const claims = Array.isArray(data.claims) ? data.claims.map((k) => [k, loadedAt] as const) : Object.entries(data.claims ?? {});
     for (const [k, at] of claims) {
       if (typeof at !== "number" || !Number.isFinite(at)) {
         this.claims.set(k, loadedAt);
@@ -295,7 +403,7 @@ export class FileStore extends MemoryStore {
         this.submitted.set(k, null);
         continue;
       }
-      this.claims.set(k, Math.min(at, pinnedAt(loadedAt)));
+      this.loadClaim(k, at, loadedAt);
       if (Object.hasOwn(data.submitted, k)) {
         // A failed reset may have left a stale timestamp on disk. Keep the submission, start grace afresh.
         this.submitted.set(k, null);
@@ -303,29 +411,178 @@ export class FileStore extends MemoryStore {
         if (checkpoint) this.operationCheckpoints.set(k, checkpoint);
       }
     }
-    this.prune();
   }
-  protected override save() {
+
+  private loadUpdate(line: string, loadedAt: number) {
+    const data: unknown = JSON.parse(line);
+    if (!isRecord(data)) throw new Error("Settlement journal contains an invalid update");
+    const row = data as JournalUpdate;
+    if (!isHash(row.hash) ||
+        (row.result === undefined ? row.settledAt !== undefined :
+          !isStoredResult(row.result, row.settledAt)) ||
+        (row.claimedAt !== undefined && !Number.isFinite(row.claimedAt)) ||
+        (row.submitted !== undefined && (row.claimedAt === undefined || (row.submitted !== null && !Number.isFinite(row.submitted)))) ||
+        (row.checkpoint !== undefined && row.submitted === undefined) ||
+        (row.prunedClaims !== undefined && !isHashList(row.prunedClaims)) ||
+        (row.prunedResults !== undefined && !isHashList(row.prunedResults))) {
+      throw new Error("Settlement journal contains an invalid update");
+    }
+    for (const hash of row.prunedClaims ?? []) {
+      this.claims.delete(hash);
+      this.submitted.delete(hash);
+      this.operationCheckpoints.delete(hash);
+    }
+    for (const hash of row.prunedResults ?? []) {
+      this.results.delete(hash);
+      this.settledAt.delete(hash);
+    }
+    const { hash, result, settledAt, claimedAt, submitted } = row;
+    this.results.delete(hash);
+    this.settledAt.delete(hash);
+    this.claims.delete(hash);
+    this.submitted.delete(hash);
+    this.operationCheckpoints.delete(hash);
+    if (result && settledAt !== undefined) {
+      this.results.set(hash, result);
+      this.settledAt.set(hash, settledAt);
+    }
+    if (claimedAt !== undefined) {
+      this.loadClaim(hash, claimedAt, loadedAt);
+      if (submitted !== undefined) {
+        this.submitted.set(hash, null);
+        const checkpoint = decodeCheckpoint(row.checkpoint);
+        if (checkpoint) this.operationCheckpoints.set(hash, checkpoint);
+      }
+    }
+    this.updates++;
+  }
+
+  private loadClaim(hash: string, at: number, loadedAt: number) {
+    const bounded = Math.min(at, pinnedAt(loadedAt));
+    this.claims.set(hash, bounded);
+    // A later append for another hash would otherwise leave the original lifetime on disk.
+    if (bounded !== at) this.needsSnapshot = true;
+  }
+
+  protected override prune() {
+    super.prune((hash) => this.prunedClaims.add(hash), (hash) => this.prunedResults.add(hash));
+  }
+
+  /**
+   * Append the named entry and pending removals, or write a full snapshot when needed or no hash is supplied.
+   * Overrides must call super.save(hash); super.save() without a hash forces a snapshot on every update.
+   */
+  protected override save(hash?: string) {
+    // Compact once the journal is large enough to amortize rewriting the live state.
+    if (hash === undefined || this.needsSnapshot ||
+        this.updates >= Math.max(MIN_COMPACTION_UPDATES, this.results.size + this.claims.size)) {
+      this.writeSnapshot();
+      return;
+    }
+    const checkpoint = this.operationCheckpoints.get(hash);
+    const row: JournalUpdate = {
+      hash,
+      // Record removals in the same synced record as the triggering update. A clock correction cannot revive them.
+      prunedClaims: this.prunedClaims.size ? [...this.prunedClaims] : undefined,
+      prunedResults: this.prunedResults.size ? [...this.prunedResults] : undefined,
+      result: this.results.get(hash),
+      settledAt: this.settledAt.get(hash),
+      claimedAt: this.claims.get(hash),
+      submitted: this.submitted.get(hash),
+      checkpoint: checkpoint && encodeCheckpoint(checkpoint),
+    };
+    const bytes = Buffer.from(JSON.stringify(row) + "\n");
+    let fd: number;
+    try {
+      fd = openSync(this.path, "r+");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      // The live process still holds all claims and results. Recreate the whole store before resuming appends.
+      this.reportMissingStore();
+      this.writeSnapshot();
+      return;
+    }
+    const before = this.journalBytes;
+    try {
+      let offset = 0;
+      while (offset < bytes.length) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset, before + offset);
+        if (written <= 0) throw new Error("Settlement journal write made no progress");
+        offset += written;
+      }
+      const end = before + bytes.length;
+      // An earlier process may have left a torn record beyond the last valid offset.
+      if (this.tornTail) ftruncateSync(fd, end);
+      fsyncSync(fd);
+      this.tornTail = false;
+      this.journalBytes = end;
+      this.prunedClaims.clear();
+      this.prunedResults.clear();
+      this.updates++;
+    } catch (e) {
+      try {
+        ftruncateSync(fd, before);
+        fsyncSync(fd);
+        this.tornTail = false;
+      } catch {
+        // The file contents are uncertain. Replace them with the restored state before appending again.
+        this.needsSnapshot = true;
+      }
+      throw e;
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  private writeSnapshot() {
+    this.needsSnapshot = true;
+    if (this.initialized && !this.missingReported) {
+      try {
+        statSync(this.path);
+      } catch (error) {
+        // This is only an observation for logging; the snapshot's writes and syncs decide whether it succeeds.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") this.reportMissingStore();
+      }
+    }
     this.ensureStoreDirectory();
     const tmp = `${this.path}.tmp`;
+    const snapshot = JSON.stringify({
+      settled: Object.fromEntries(this.results),
+      settledAt: Object.fromEntries(this.settledAt),
+      claims: Object.fromEntries(this.claims),
+      submitted: Object.fromEntries(this.submitted),
+      operationCheckpoints: Object.fromEntries(
+        Array.from(this.operationCheckpoints, ([hash, checkpoint]) => [hash, encodeCheckpoint(checkpoint)]),
+      ),
+    });
+    const body = JOURNAL_HEADER + snapshot + "\n";
     const fd = openSync(tmp, "w");
     try {
-      // writeFileSync keeps writing after a short write; a single writeSync call would not.
-      writeFileSync(fd, JSON.stringify({
-        settled: Object.fromEntries(this.results),
-        settledAt: Object.fromEntries(this.settledAt),
-        claims: Object.fromEntries(this.claims),
-        submitted: Object.fromEntries(this.submitted),
-        operationCheckpoints: Object.fromEntries(
-          Array.from(this.operationCheckpoints, ([hash, checkpoint]) => [hash, encodeCheckpoint(checkpoint)]),
-        ),
-      }));
+      writeFileSync(fd, body);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     renameSync(tmp, this.path);
+    this.initialized = true;
     this.syncStorePath();
+    this.missingReported = false;
+    this.journalBytes = Buffer.byteLength(body);
+    this.prunedClaims.clear();
+    this.prunedResults.clear();
+    this.needsSnapshot = false;
+    this.updates = 0;
+    this.tornTail = false;
+  }
+
+  private reportMissingStore() {
+    if (!this.initialized || this.missingReported) return;
+    this.missingReported = true;
+    try {
+      this.log?.({ event: "store_missing", path: this.path });
+    } catch {
+      /* A failed logger must not prevent persistence recovery. */
+    }
   }
 
   private ensureStoreDirectory() {
@@ -351,6 +608,18 @@ export class FileStore extends MemoryStore {
       syncStoreDirectory(dirname(child), true);
     }
     this.ancestorsSynced = true;
+  }
+}
+
+/** Sync a store file that an earlier process may have written without syncing. */
+function syncStoreFile(path: string, journal: boolean) {
+  // Linux can sync a read-only legacy snapshot, which the first save replaces atomically.
+  // Journals need write access for appends. Other platforms retain writable descriptors; Windows needs one to flush.
+  const fd = openSync(path, process.platform === "linux" && !journal ? "r" : "r+");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
   }
 }
 

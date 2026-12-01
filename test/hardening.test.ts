@@ -1531,11 +1531,11 @@ test("results older than RESULT_TTL_MS are forgotten, and the file keeps their t
   try {
     Date.now = () => realNow() + RESULT_TTL_MS / 2;
     store.set("0xnew", { success: true } as never);
-    const saved = JSON.parse(readFileSync(path, "utf8")) as { settledAt: Record<string, number> };
-    assert.deepEqual(Object.keys(saved.settledAt).sort(), ["0xnew", "0xold"]);
+    const saved = (store as unknown as { settledAt: Map<string, number> }).settledAt;
+    assert.deepEqual([...saved.keys()].sort(), ["0xnew", "0xold"]);
     const reloaded = (new FileStore(path) as unknown as { settledAt: Map<string, number> }).settledAt;
-    assert.equal(reloaded.get("0xnew"), saved.settledAt["0xnew"], "a reload keeps each result's time");
-    assert.equal(reloaded.get("0xold"), saved.settledAt["0xold"]);
+    assert.equal(reloaded.get("0xnew"), saved.get("0xnew"), "a reload keeps each result's time");
+    assert.equal(reloaded.get("0xold"), saved.get("0xold"));
     Date.now = () => realNow() + RESULT_TTL_MS + 1000;
     store.claim("0xother"); // prunes and writes
     assert.equal(store.get("0xold"), undefined);
@@ -2210,7 +2210,7 @@ test("a claim time in settled.json that is not a number counts as claimed now an
   try {
     Date.now = () => realNow() + CLAIM_TTL_MS + 1000;
     store.claim("0xcc"); // prunes and writes
-    const saved = JSON.parse(readFileSync(path, "utf8")) as { claims: Record<string, unknown> };
+    const saved = JSON.parse(readFileSync(path, "utf8").split("\n")[1]!) as { claims: Record<string, unknown> };
     assert.deepEqual(Object.keys(saved.claims), ["0xcc"]);
   } finally {
     Date.now = realNow;
@@ -3231,12 +3231,12 @@ test("both schemes recover a two-hour-old submission once and end a replaced non
   let sends = 0;
   class RecoveryStore extends FileStore {
     rejectNonceResult = false;
-    protected override save() {
+    protected override save(hash?: string) {
       if (this.rejectNonceResult &&
           (this.get(txHash)?.errorReason === "nonce_used" || this.get(opHash)?.errorReason === "nonce_used")) {
         throw new Error("final result write failed");
       }
-      super.save();
+      super.save(hash);
     }
   }
   const bundler = await fakeBundler(

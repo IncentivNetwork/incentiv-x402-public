@@ -307,7 +307,7 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
         } catch (e) {
           if (e instanceof SettleDeadlineError) {
             this.log({ event: "settle_checks_timeout", hash: d.txHash });
-            return this.fail("settle_timeout", "the checks did not finish within the settle window; nothing was submitted; resend the same payload", d.sender);
+            return this.fail("settle_timeout", "the checks did not finish within the settle window; nothing was submitted in this attempt; an earlier submission may still land; resend the same payload", d.sender);
           }
           const v = this.invalid(e, "unexpected_settle_error");
           // Submitted here before and it may still land: wait for the receipt instead of failing, and never submit

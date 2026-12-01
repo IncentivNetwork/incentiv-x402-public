@@ -48,7 +48,7 @@ const discovery = flagEnv("DISCOVERY", false);
 const catalog = discovery ? new Catalog(join(dataDir, "catalog.json"), Date.now, log) : undefined;
 const { app } = createFacilitatorApp({
   config,
-  store: new FileStore(join(dataDir, "settled.json")),
+  store: new FileStore(join(dataDir, "settled.json"), log),
   discovery,
   catalog,
   trustProxy: trust === undefined ? undefined : /^\d+$/.test(trust) ? Number(trust) : trust,
