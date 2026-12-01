@@ -1,6 +1,7 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { x402Facilitator } from "@x402/core/facilitator";
 import { EOA_SCHEME, NETWORK, SCHEME } from "../constants.js";
+import { LISTING_CHECK_MS, MERCHANT_LISTING_EXTENSION } from "./merchant-listing.js";
 import { Catalog, QueryTooLongError } from "./catalog.js";
 import { IncentivEoaTxFacilitatorScheme } from "../scheme/facilitator-eoa.js";
 import { IncentivUserOpFacilitatorScheme, type FacilitatorOptions } from "../scheme/facilitator.js";
@@ -62,7 +63,7 @@ export interface FacilitatorAppOptions extends FacilitatorOptions {
   verifyPerMinute?: number;
   settlePerMinute?: number;
   /**
-   * Bazaar discovery: the catalog of paid resources, `/discovery/*` and the `bazaar` extension in `/supported`.
+   * Bazaar discovery: the catalog of paid resources, `/discovery/*` and the `bazaar` and `incentiv-listing` extensions in `/supported`.
    * Off by default; when off, no catalog is kept and a settle records nothing. Only `true` turns it on: any
    * value that is not a boolean (a string such as "off", say) is refused.
    */
@@ -84,6 +85,8 @@ export interface FacilitatorAppOptions extends FacilitatorOptions {
 
 /** How long a /health answer is reused, so the endpoint cannot be used to flood the RPC and bundler. */
 const HEALTH_CACHE_MS = 5_000;
+/** Leave time after the optional listing check to record its outcome and send the payment result. */
+const SETTLE_RESPONSE_RESERVE_MS = 100;
 
 export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   app: Express;
@@ -106,8 +109,13 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   const eoaScheme = new IncentivEoaTxFacilitatorScheme({ ...options, log });
   const catalog = options.discovery === true ? (options.catalog ?? new Catalog(undefined, undefined, log)) : undefined;
   const facilitator = new x402Facilitator().register(NETWORK, eoaScheme).register(NETWORK, scheme);
-  if (catalog) facilitator.registerExtension({ key: "bazaar" });
+  if (catalog) {
+    catalog.requireMerchantAuthorization();
+    facilitator.registerExtension({ key: "bazaar" });
+    facilitator.registerExtension({ key: MERCHANT_LISTING_EXTENSION });
+  }
   const chain = makeChain(options.config);
+  const settleWindowMs = options.settleTimeoutMs ?? 60_000;
   const verifyLimit = new RateLimit(options.verifyPerMinute ?? 120);
   const settleLimit = new RateLimit(options.settlePerMinute ?? 60);
   // Built, and so validated, in both modes; used only with discovery on.
@@ -180,6 +188,7 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   app.post("/settle", limited(settleLimit), async (req, res) => {
     const b = body(req, res);
     if (!b) return;
+    const started = performance.now();
     const result = await facilitator.settle(b.paymentPayload, b.paymentRequirements);
     log({
       event: "settle",
@@ -194,9 +203,10 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     // told the outcome. The payment is final by now: a catalog failure must never turn it into an error for the
     // merchant.
     if (catalog && result.success && b.paymentPayload.extensions?.bazaar) {
-      let status: ReturnType<Catalog["record"]>;
+      let status: Awaited<ReturnType<Catalog["recordVerified"]>>;
       try {
-        status = catalog.record(b.paymentPayload, b.paymentRequirements, undefined, result.payer);
+        const deadline = Math.min(performance.now() + LISTING_CHECK_MS, started + settleWindowMs - SETTLE_RESPONSE_RESERVE_MS);
+        status = await catalog.recordVerified(b.paymentPayload, b.paymentRequirements, result.payer, chain.client, () => deadline - performance.now());
       } catch (e) {
         log({ event: "catalog_error", error: logMessage(e) });
         status = { status: "rejected", rejectedReason: "the catalog is unavailable" };

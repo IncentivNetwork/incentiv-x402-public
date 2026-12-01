@@ -10,4 +10,4 @@ export { IncentivEoaTxScheme } from "./scheme/server-eoa.js";
 export { IncentivEoaTxClientScheme, type IncentivEoaPayer, type EoaPaymentPayload } from "./scheme/client-eoa.js";
 export { IncentivEoaTxFacilitatorScheme } from "./scheme/facilitator-eoa.js";
 export { decodeEoaPayment, deadlineMarker } from "./eoa.js";
-export { Catalog, type DiscoveryEntry } from "./facilitator/catalog.js";
+export { Catalog, createMerchantListingExtension, type DiscoveryEntry } from "./facilitator/catalog.js";

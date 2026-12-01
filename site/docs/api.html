@@ -46,7 +46,7 @@
   "extensions": [],
   "signers": { "eip155:24101": [] }
 }</code></pre>
-  <p><code>extensions</code> lists <code>"bazaar"</code> only when discovery is on. <code>signers</code> is empty because the facilitator holds no signing key.</p>
+  <p><code>extensions</code> lists <code>"bazaar"</code> and <code>"incentiv-listing"</code> only when discovery is on. <code>signers</code> is empty because the facilitator holds no signing key.</p>
 
   <h2>POST /verify</h2>
 <pre><code>curl -X POST https://x402.incentiv.io/verify \
@@ -134,7 +134,7 @@
     <tr><td><code>/discovery/resources</code></td><td><code>type</code>, <code>payTo</code>, <code>scheme</code>, <code>network</code>, <code>limit</code> (at most 100), <code>offset</code></td><td><code>{ x402Version: 2, items, pagination }</code></td></tr>
     <tr><td><code>/discovery/search</code></td><td><code>query</code> (at most 200 characters), plus the same filters and <code>limit</code></td><td><code>{ x402Version: 2, resources, partialResults, pagination: null }</code></td></tr>
   </table>
-  <p>A resource is cataloged when a payment for it settles and its route declared Bazaar discovery info. There is no manual registration. Listings are not authenticated: the details of an entry come from whoever pays. Do not trust them without checking the resource's live <code>402</code>.</p>
+  <p>A resource is cataloged when a payment for it settles and its route declared Bazaar discovery info. There is no manual registration. The payment recipient signs each listing (the <code>incentiv-listing</code> extension), so a payer cannot change its details. The signature shows who is paid, not that the listing is accurate: do not trust a listing without checking the resource's live <code>402</code>.</p>
 
   <h2>Errors and limits</h2>
   <table>

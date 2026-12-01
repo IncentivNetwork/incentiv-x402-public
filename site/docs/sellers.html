@@ -186,14 +186,29 @@ app.get("/weather", (c) =&gt; c.json({ city: "Kyiv", tempC: 21 }));
 serve({ fetch: app.fetch, port: 4021 });</code></pre>
 
   <h2>Discovery (optional)</h2>
-  <p>Declare discovery info, and a facilitator that runs with discovery on catalogs the route after its first paid request. Agents then find it through <code>/discovery/resources</code> and <code>/discovery/search</code>. No registration is needed. A facilitator that offers discovery lists <code>bazaar</code> under <code>extensions</code> in its <code>/supported</code> answer; check <a href="https://x402.incentiv.io/supported"><code>/supported</code></a> to see whether the public one does.</p>
+  <p>Declare discovery info and sign it with the key of the address the route is paid to, and a facilitator that runs with discovery on catalogs the route after a paid request. Agents then find it through <code>/discovery/resources</code> and <code>/discovery/search</code>. No registration is needed. A facilitator that offers discovery lists <code>bazaar</code> and <code>incentiv-listing</code> under <code>extensions</code> in its <code>/supported</code> answer; check <a href="https://x402.incentiv.io/supported"><code>/supported</code></a> to see whether the public one does.</p>
 <pre><code>import { bazaarResourceServerExtension, declareDiscoveryExtension } from "@x402/extensions/bazaar";
+import { privateKeyToAccount } from "viem/accounts";
+import { createMerchantListingExtension } from "@incentiv/x402";
+
+// The key of the address the route is paid to: payTo is merchant.address in its payment options.
+const merchant = privateKeyToAccount(process.env.PAY_TO_KEY as `0x${string}`);
 
 server.registerExtension(bazaarResourceServerExtension);
+server.registerExtension(createMerchantListingExtension(
+  merchant.address,
+  (data) =&gt; merchant.signTypedData(data),
+  "https://weather.example.com",
+));
 // in the route config:
+//   resource: "https://weather.example.com/weather",
 //   serviceName: "Example Weather",
 //   tags: ["weather"],
-//   extensions: { ...declareDiscoveryExtension({ output: { example: { city: "Kyiv", tempC: 21 } } }) },</code></pre>
+//   extensions: {
+//     ...declareDiscoveryExtension({ output: { example: { city: "Kyiv", tempC: 21 } } }),
+//     "incentiv-listing": {},
+//   },</code></pre>
+  <p>The signing key must be on the server: a <code>402</code> response can carry a listing proof for each payment option, valid for five minutes. For a smart account it is any key its ERC-1271 check accepts, which for an Incentiv account is a key that controls its funds, so receive the payments of discoverable routes at an address of their own and move the money out regularly, or keep the key in a KMS. The extension waits up to 2 seconds, passes an <code>AbortSignal</code> to the signer, and allows 16 signing operations in flight per instance. A paid retry can proceed without waiting for the signer. Signatures are added only while the encoded <code>PAYMENT-REQUIRED</code> header stays within 8 KiB. Declare <code>incentiv-listing</code> after the route's other extensions: x402 runs their hooks in the order declared, and the size check sees only what the hooks before it have added. The extension signs only routes on the HTTPS origin it is given; set the route's <code>resource</code> to its public URL when the server sees another host or <code>http</code>, as it does behind a proxy that ends TLS. Keep the server's clock synced: the facilitator refuses a signature from a clock more than 10 seconds ahead of its own.</p>
   <p>The merchant sees the outcome in the facilitator's <code>EXTENSION-RESPONSES</code> header: <code>bazaar.status</code> is <code>success</code> or <code>rejected</code>.</p>
 
   <h2>Errors</h2>

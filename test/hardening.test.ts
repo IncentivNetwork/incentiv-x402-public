@@ -6,15 +6,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import * as viem from "viem";
-import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
+import { privateKeyToAccount } from "viem/accounts";
+import type { PaymentPayload, PaymentRequirements, ResourceServerExtension } from "@x402/core/types";
+import { bazaarResourceServerExtension, declareDiscoveryExtension } from "@x402/extensions/bazaar";
+import { decodePaymentRequiredHeader, encodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
+import { x402ResourceServer } from "@x402/core/server";
+import { paymentMiddleware } from "@x402/express";
 import { spawn } from "node:child_process";
 import express from "express";
 import { createFacilitatorApp, rateKey } from "../src/facilitator/app.js";
-import { Catalog, CATALOG_LIMITS, QueryTooLongError } from "../src/facilitator/catalog.js";
+import { Catalog, CATALOG_LIMITS, QueryTooLongError, createMerchantListingExtension } from "../src/facilitator/catalog.js";
+import { ERC1271_GAS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_SIGN_MS, listingDigest, listingTypedData } from "../src/facilitator/merchant-listing.js";
 import { CLAIM_TTL_MS, FileStore, MemoryStore, NONCE_USED_GRACE_MS, RESULT_TTL_MS } from "../src/facilitator/store.js";
 import { claimSubmission } from "../src/facilitator/claim-recovery.js";
 import { checkPaysRequirements, logMessage, PaymentError, publicMessage } from "../src/decode.js";
-import { IncentivEoaTxFacilitatorScheme, IncentivUserOpFacilitatorScheme, MAINNET } from "../src/index.js";
+import { EOA_SCHEME, IncentivEoaTxFacilitatorScheme, IncentivEoaTxScheme, IncentivUserOpFacilitatorScheme, IncentivUserOpScheme, MAINNET, NETWORK, SCHEME } from "../src/index.js";
 import { BundlerRpcError, bundlerRpc, nonceRefusal } from "../src/userop.js";
 import { encodeAbiParameters, encodeEventTopics, HttpRequestError, RpcRequestError, zeroAddress, type Address, type Hex } from "viem";
 import { entryPointAbi, erc20Abi } from "../src/abi.js";
@@ -606,7 +612,7 @@ async function serve(app: import("express").Express) {
 
 test("a catalog failure never turns a successful settle into an error, and errors carry no internals", async () => {
   const catalog = new Catalog();
-  catalog.record = () => {
+  catalog.recordVerified = async () => {
     throw new Error("disk full at /data/catalog.json");
   };
   const logged: Record<string, unknown>[] = [];
@@ -628,7 +634,7 @@ test("a catalog failure never turns a successful settle into an error, and error
     // A rejection built from payer input must not grow the header: the reason is fixed and short.
     const hostile = bazaar();
     (hostile.info as { input: Record<string, unknown> }).input.method = "X".repeat(3_000);
-    catalog.record = Catalog.prototype.record.bind(new Catalog());
+    catalog.recordVerified = Catalog.prototype.recordVerified.bind(catalog);
     const r2 = await post("/settle", JSON.stringify({ paymentPayload: payload("https://api.example.com/weather", hostile), paymentRequirements: req() }));
     assert.equal(r2.status, 200);
     assert.deepEqual(await r2.json(), settled, "the merchant still receives the settlement");
@@ -636,7 +642,7 @@ test("a catalog failure never turns a successful settle into an error, and error
     assert.ok(header.length < 200, `EXTENSION-RESPONSES is ${header.length} bytes`);
     assert.ok(logged.some((l) => l.event === "catalog_rejected" && String(l.detail).includes("XXXX")), "the detail goes to the log");
     // A refusal without a detail is logged too.
-    catalog.record = () => ({ status: "rejected", rejectedReason: "no room in the catalog" });
+    catalog.recordVerified = async () => ({ status: "rejected", rejectedReason: "no room in the catalog" });
     await post("/settle", JSON.stringify({ paymentPayload: p, paymentRequirements: req() }));
     assert.ok(logged.some((l) => l.event === "catalog_rejected" && l.reason === "no room in the catalog" && !("detail" in l)));
 
@@ -2678,7 +2684,7 @@ test("the user-operation nonce check reads EntryPoint.getNonce: used when it mov
 test("the app passes the settled payer to the catalog, so its payments count", async () => {
   const catalog = new Catalog();
   const payers: unknown[] = [];
-  catalog.record = (_p, _r, _at, payer) => {
+  catalog.recordVerified = async (_p, _r, payer) => {
     payers.push(payer);
     return { status: "success" };
   };
@@ -2697,8 +2703,8 @@ test("the app passes the settled payer to the catalog, so its payments count", a
 test("discovery is off by default: no discovery routes, no bazaar extension, and a settle records nothing", async () => {
   // Any catalog the app might still create would record through the prototype.
   let recorded = 0;
-  const record = Catalog.prototype.record;
-  Catalog.prototype.record = () => {
+  const record = Catalog.prototype.recordVerified;
+  Catalog.prototype.recordVerified = async () => {
     recorded++;
     return { status: "success" };
   };
@@ -2721,7 +2727,7 @@ test("discovery is off by default: no discovery routes, no bazaar extension, and
     assert.equal(r.headers.get("extension-responses"), null, "no Bazaar status is sent");
     assert.equal(recorded, 0, "nothing is cataloged");
   } finally {
-    Catalog.prototype.record = record;
+    Catalog.prototype.recordVerified = record;
     await close();
   }
 });
@@ -2764,23 +2770,681 @@ test("createFacilitatorApp leaves unknown paths to the caller: a route added aft
   }
 });
 
-test("with discovery on, the discovery routes and the bazaar extension are on offer", async () => {
-  const made = createFacilitatorApp({ discovery: true, log: () => {} });
-  assert.ok(made.catalog, "an in-memory catalog is the default");
+const listingAccount = privateKeyToAccount(`0x${"17".repeat(32)}`);
+async function signListing(
+  p: PaymentPayload, r: PaymentRequirements, payTo = listingAccount.address,
+  origin = new URL(p.resource!.url).origin,
+) {
+  const extension = createMerchantListingExtension(payTo, (data) => listingAccount.signTypedData(data), origin);
+  const proof = await extension.enrichPaymentRequiredResponse!({}, {
+    requirements: [r],
+    resourceInfo: p.resource!,
+    error: "Payment required",
+    paymentRequiredResponse: { x402Version: 2, resource: p.resource!, accepts: [r], extensions: p.extensions },
+  });
+  return { ...p, extensions: { ...p.extensions, [extension.key]: proof } };
+}
+
+test("discovery on advertises Bazaar and catalogs only merchant-signed payment details", async () => {
+  const rpc = await fakeBundler("0x");
+  const made = createFacilitatorApp({ discovery: true, config: { ...MAINNET, rpcUrl: rpc.url }, log: () => {} });
+  assert.ok(made.catalog);
   made.eoaScheme.settle = async () => ({ success: true, payer: addr(7), transaction: "0x01", network: "eip155:24101", amount: "1" }) as never;
   const { base, close } = await serve(made.app);
   try {
     const supported = (await (await fetch(`${base}/supported`)).json()) as { extensions: string[] };
-    assert.deepEqual(supported.extensions, ["bazaar"]);
-    const r = await fetch(`${base}/settle`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paymentPayload: payload("https://api.example.com/weather"), paymentRequirements: req() }) });
-    const status = JSON.parse(Buffer.from(r.headers.get("extension-responses") ?? "", "base64").toString()) as { bazaar: { status: string } };
-    assert.equal(status.bazaar.status, "success");
-    const listed = (await (await fetch(`${base}/discovery/resources`)).json()) as { items: { resource: string }[] };
-    assert.deepEqual(listed.items.map((e) => e.resource), ["https://api.example.com/weather"]);
+    assert.deepEqual(supported.extensions, ["bazaar", "incentiv-listing"]);
+    const url = "https://api.example.com/weather";
+    const quote = req(listingAccount.address);
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    const signed = await signListing(p, quote);
+    const post = async (paymentPayload: PaymentPayload, paymentRequirements = quote) => {
+      const r = await fetch(`${base}/settle`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paymentPayload, paymentRequirements }) });
+      assert.equal((await r.json() as { success: boolean }).success, true);
+      return (JSON.parse(Buffer.from(r.headers.get("extension-responses") ?? "", "base64").toString()) as { bazaar: { status: string } }).bazaar.status;
+    };
+    assert.equal(await post(p), "rejected");
+    assert.equal(await post(signed), "success");
+    assert.equal(await post({ ...signed, resource: { ...signed.resource!, description: "tampered" } }), "rejected");
+    assert.equal(await post(signed, { ...quote, amount: "2" }), "rejected");
+    const wrongSigner = await signListing(payload(url, bazaar(), merchant) as PaymentPayload, req(), merchant);
+    assert.equal(await post(wrongSigner, req()), "rejected");
+    const listed = (await (await fetch(`${base}/discovery/resources`)).json()) as { items: DiscoveryListing[] };
+    assert.deepEqual(listed.items.map(({ resource, description }) => ({ resource, description })), [{ resource: url, description: "Weather" }]);
     assert.equal((await fetch(`${base}/discovery/search?query=weather`)).status, 200);
   } finally {
     await close();
+    rpc.close();
   }
+});
+type DiscoveryListing = { resource: string; description?: string };
+
+test("a listing signature check gets only what is left of the settle window, and one that does not answer is rejected", async (t) => {
+  const catalog = new Catalog();
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/slow", bazaar(), quote.payTo) as PaymentPayload, quote);
+  let reads = 0;
+  let signal: AbortSignal | undefined;
+  const hanging = {
+    request: (_rpc: unknown, options: { signal: AbortSignal }) => {
+      reads++;
+      signal = options.signal;
+      return new Promise<never>(() => {});
+    },
+  } as never;
+  const started = Date.now();
+  assert.equal((await catalog.recordVerified(signed, quote, addr(23), hanging, 50)).status, "rejected");
+  assert.ok(signal?.aborted, "the deadline aborts the in-flight request");
+  assert.ok(Date.now() - started < 2_000, "the check gave up at its deadline");
+  assert.equal((await catalog.recordVerified(signed, quote, addr(23), hanging, 0)).status, "rejected");
+  assert.equal(reads, 1, "no time left means no chain read");
+  // The code lookup answers only after the check gave up: no isValidSignature call follows.
+  let answer!: (code: Hex) => void;
+  let contractCalls = 0;
+  const late = {
+    request: ({ method }: { method: string }) => {
+      if (method === "eth_getCode") return new Promise<Hex>((ok) => { answer = ok; });
+      contractCalls++;
+      return Promise.resolve("0x");
+    },
+  } as never;
+  assert.equal((await catalog.recordVerified(signed, quote, addr(23), late, 50)).status, "rejected");
+  answer("0x1234");
+  await new Promise((ok) => setTimeout(ok, 50));
+  assert.equal(contractCalls, 0);
+
+  const rpc = await fakeBundler("0x");
+  let clock = 1_000_000;
+  let wallClock = Date.now();
+  let wallAdjustment = 0;
+  t.mock.method(performance, "now", () => clock);
+  let settleTakes = 0;
+  let preparationTakes = 0;
+  const delayedCatalog = new Catalog(undefined, () => {
+    clock += preparationTakes;
+    wallClock += preparationTakes;
+    return Date.now();
+  });
+  const made = createFacilitatorApp({ discovery: true, catalog: delayedCatalog, config: { ...MAINNET, rpcUrl: rpc.url }, now: () => wallClock, log: () => {} });
+  made.eoaScheme.settle = async () => {
+    clock += settleTakes;
+    wallClock += settleTakes + wallAdjustment;
+    return { success: true, payer: addr(7), transaction: "0x01", network: "eip155:24101", amount: "1" } as never;
+  };
+  const { base, close } = await serve(made.app);
+  try {
+    const post = async () => {
+      const r = await fetch(`${base}/settle`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paymentPayload: signed, paymentRequirements: quote }) });
+      assert.equal((await r.json() as { success: boolean }).success, true);
+      return (JSON.parse(Buffer.from(r.headers.get("extension-responses") ?? "", "base64").toString()) as { bazaar: { status: string } }).bazaar.status;
+    };
+    settleTakes = 60_000;
+    assert.equal(await post(), "rejected");
+    assert.ok(!rpc.methods.includes("eth_getCode"), "a settle that used its whole window does not wait for the chain");
+    settleTakes = 59_950;
+    wallAdjustment = -300;
+    assert.equal(await post(), "rejected");
+    assert.ok(!rpc.methods.includes("eth_getCode"), "a backward wall-clock adjustment cannot spend the response reserve");
+    wallAdjustment = 0;
+    settleTakes = 59_600;
+    preparationTakes = 350;
+    assert.equal(await post(), "rejected");
+    assert.ok(!rpc.methods.includes("eth_getCode"), "the listing preparation consumes the same deadline as the RPC");
+    settleTakes = 55_000;
+    preparationTakes = 0;
+    assert.equal(await post(), "success");
+    assert.ok(rpc.methods.includes("eth_getCode"));
+  } finally {
+    await close();
+    rpc.close();
+  }
+});
+
+test("the merchant signing extension signs only for its configured origin", async () => {
+  const quote = req(listingAccount.address);
+  const p = payload("https://different.example/weather", bazaar(), quote.payTo) as PaymentPayload;
+  const result = await signListing(p, quote, listingAccount.address, "https://api.example.com");
+  assert.equal(result.extensions?.["incentiv-listing"], undefined);
+  const sign = (data: Parameters<typeof listingAccount.signTypedData>[0]) => listingAccount.signTypedData(data);
+  createMerchantListingExtension(listingAccount.address, sign, "https://api.example.com/");
+  for (const origin of ["https://api.example.com/v1", "https://api.example.com?x=1", "http://api.example.com", "https://localhost"]) {
+    assert.throws(() => createMerchantListingExtension(listingAccount.address, sign, origin), /public HTTPS resource origin/, origin);
+  }
+});
+
+test("listing RPC checks give up on a transient failure without retrying", async () => {
+  const rpc = express();
+  rpc.use(express.json());
+  const methods: string[] = [];
+  let failMethod = "eth_call";
+  rpc.post("/", (request, response) => {
+    const { id, method } = request.body as { id: number; method: string };
+    methods.push(method);
+    if (method === failMethod) {
+      response.set("Retry-After", "1").status(503).end();
+      return;
+    }
+    response.json({ jsonrpc: "2.0", id, result: "0x1234" });
+  });
+  const { base, close } = await serve(rpc);
+  const client = viem.createPublicClient({ transport: viem.http(base) });
+  const catalog = new Catalog();
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/rpc", bazaar(), quote.payTo) as PaymentPayload, quote);
+  try {
+    assert.equal((await catalog.recordVerified(signed, quote, addr(23), client, 500)).status, "rejected");
+    failMethod = "eth_getCode";
+    assert.equal((await catalog.recordVerified(signed, quote, addr(23), client, 500)).status, "rejected");
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    assert.deepEqual(methods, ["eth_getCode", "eth_call", "eth_getCode"]);
+  } finally {
+    await close();
+  }
+});
+
+test("a listing signature covers the Bazaar declaration and the expiry, and only a well-formed one is checked", async () => {
+  const catalog = new Catalog();
+  let checks = 0;
+  const client = { request: async () => { checks++; return "0x"; } } as never;
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/bound", bazaar(), quote.payTo) as PaymentPayload, quote);
+  type Proof = { info: { expiresAt: number; signatures: Record<string, string> } };
+  const proof = signed.extensions!["incentiv-listing"] as Proof;
+  const withProof = (info: Proof["info"]) => ({ ...signed, extensions: { ...signed.extensions, "incentiv-listing": { ...proof, info } } });
+  const record = (p: PaymentPayload) => catalog.recordVerified(p, quote, addr(23), client);
+  // A payer's own declaration for the merchant's route, and the merchant's proof with a later expiry.
+  const theirs = bazaar();
+  (theirs.info as { output: { example: unknown } }).output.example = { apiKey: "send your API key here" };
+  assert.equal((await record({ ...signed, extensions: { ...signed.extensions, bazaar: theirs } })).status, "rejected");
+  assert.equal((await record(withProof({ ...proof.info, expiresAt: proof.info.expiresAt + 5 }))).status, "rejected");
+  // A signature that is not whole bytes, or over 2,048 bytes, is refused without asking the chain.
+  const everyDigest = (signature: string) => Object.fromEntries(Object.keys(proof.info.signatures).map((digest) => [digest, signature]));
+  for (const signature of ["0x123", `0x${"ab".repeat(2049)}`]) {
+    assert.equal((await record(withProof({ ...proof.info, signatures: everyDigest(signature) }))).status, "rejected");
+  }
+  assert.equal(checks, 0);
+  assert.equal((await record(withProof({ ...proof.info, signatures: everyDigest(`0x${"ab".repeat(2048)}`) }))).status, "rejected");
+  assert.equal(checks, 1);
+  assert.equal((await record(signed)).status, "success");
+  assert.deepEqual(catalog.list({}).items[0]!.extensions, { bazaar: signed.extensions!.bazaar });
+});
+
+test("the listing signature format is pinned: a fixed listing has a fixed digest", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const payTo = "0x7e9fb40f66c4e132Fa5E64E49f307E02B76540f8";
+  const digests: string[] = [];
+  const extension = createMerchantListingExtension(payTo, async (data) => {
+    digests.push(listingDigest(data));
+    return "0x";
+  }, "https://api.example.com");
+  const quote = req(payTo);
+  const p = payload("https://api.example.com/weather", bazaar(), payTo) as PaymentPayload;
+  const proof = await extension.enrichPaymentRequiredResponse!({}, {
+    requirements: [quote], resourceInfo: p.resource!, error: "Payment required",
+    paymentRequiredResponse: { x402Version: 2, resource: p.resource!, accepts: [quote], extensions: p.extensions },
+  }) as { info: { expiresAt: number } };
+  assert.equal(proof.info.expiresAt, 1_800_000_300);
+  // The domain and the type alone, then the whole path from a 402 response, details hash included. Other signers
+  // rely on both, so a change to either, or to how a listing is normalized, must be deliberate.
+  const fixed = listingTypedData("https://api.example.com/weather", "GET", payTo, `0x${"00".repeat(32)}`, 1_800_000_300);
+  assert.equal(listingDigest(fixed), "0x945551c3266e062e9f820067c824646d48548519364bd0e03678ead803a75856");
+  assert.deepEqual(digests, ["0x11b83799ac0bdda7b1e4952fc1b7f3e23e14d7fd4b4190bff2bc332456f271c5"]);
+});
+
+test("a facilitator with discovery on drops listings and waiting routes saved before merchant signatures", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-unsigned-catalog-", { maxEntriesPerPayTo: 1 });
+  const unsigned = open(Date.now);
+  assert.equal(unsigned.record(payload("https://api.example.com/hijacked") as never, req(), undefined, addr(1)).status, "success");
+  assert.equal(unsigned.record(payload("https://api.example.com/waiting") as never, req(), undefined, addr(2)).status, "rejected");
+  unsigned.flush();
+  assert.ok("pending" in JSON.parse(readFileSync(path, "utf8")));
+
+  const catalog = open(Date.now);
+  const { app } = createFacilitatorApp({ discovery: true, catalog, log: () => {} });
+  const { base, close } = await serve(app);
+  try {
+    const listed = (await (await fetch(`${base}/discovery/resources`)).json()) as { items: unknown[] };
+    assert.deepEqual(listed.items, []);
+  } finally {
+    await close();
+  }
+  catalog.flush();
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { merchantVerified: true });
+});
+
+const erc1271 = viem.parseAbi(["function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)"]);
+/** A chain client for a payTo that is a contract: its ERC-1271 answer comes from `answer`. */
+function contractAccount(answer: (digest: Hex, signature: Hex, gas: bigint | undefined) => string) {
+  return {
+    request: async ({ method, params }: { method: string; params: [{ data: Hex; gas?: Hex }] }) => {
+      if (method === "eth_getCode") return "0x1234";
+      assert.equal(method, "eth_call");
+      const [{ data, gas }] = params;
+      const { args } = viem.decodeFunctionData({ abi: erc1271, data });
+      const result = answer(args[0], args[1], gas === undefined ? undefined : BigInt(gas)) as Hex;
+      return viem.encodeFunctionResult({ abi: erc1271, functionName: "isValidSignature", result });
+    },
+  } as never;
+}
+
+test("contract merchant signatures require the ERC-1271 magic value", async (t) => {
+  const { open } = catalogOnDisk(t, "x402-merchant-catalog-");
+  const catalog = open(Date.now);
+  const quote = req();
+  const p = payload("https://api.example.com/contract") as PaymentPayload;
+  catalog.record(payload("https://api.example.com/legacy") as never, quote);
+  const signed = await signListing(p, quote, merchant);
+  const proof = signed.extensions?.["incentiv-listing"] as { info: { signatures: Record<string, string> } };
+  for (const digest of Object.keys(proof.info.signatures)) proof.info.signatures[digest] = "0x";
+  let magic = "0xffffffff";
+  const gas: (bigint | undefined)[] = [];
+  const client = contractAccount((digest, signature, limit) => {
+    const signatures = (signed.extensions?.["incentiv-listing"] as { info: { signatures: Record<string, string> } }).info.signatures;
+    assert.equal(signatures[digest], signature);
+    gas.push(limit);
+    return magic;
+  });
+  assert.equal((await catalog.recordVerified(signed, quote, undefined, client)).status, "rejected");
+  assert.deepEqual(gas, [ERC1271_GAS], "the account's code runs with a gas limit of its own");
+  magic = "0x1626ba7e";
+  assert.equal((await catalog.recordVerified(signed, quote, undefined, client)).status, "success");
+  catalog.flush();
+  const restarted = open(Date.now);
+  restarted.requireMerchantAuthorization();
+  assert.deepEqual(restarted.list({}).items.map((entry) => entry.resource), ["https://api.example.com/contract"]);
+  assert.equal(restarted.record(p, quote).status, "rejected");
+});
+
+test("the Express 402 flow signs enriched Bazaar templates for both payment schemes", async () => {
+  const origin = "https://api.example.com";
+  const catalog = new Catalog();
+  const quoteStatuses: { scheme: string; status: string }[] = [];
+  const resource = new x402ResourceServer({
+    getSupported: async () => ({
+      kinds: [EOA_SCHEME, SCHEME].map((scheme) => ({ x402Version: 2, scheme, network: NETWORK })),
+      extensions: ["bazaar", "incentiv-listing"],
+      signers: {},
+    }),
+    verify: async () => ({ isValid: true }),
+    settle: async (payment, quote) => {
+      const client = { request: async () => "0x" } as never;
+      const status = await catalog.recordVerified(payment, quote, addr(23), client);
+      quoteStatuses.push({ scheme: quote.scheme, status: status.status });
+      return { success: true, transaction: `0x${"11".repeat(32)}`, network: NETWORK };
+    },
+  });
+  resource.register(NETWORK, new IncentivEoaTxScheme());
+  resource.register(NETWORK, new IncentivUserOpScheme());
+  resource.registerExtension(createMerchantListingExtension(listingAccount.address, (data) => listingAccount.signTypedData(data), origin));
+  resource.registerExtension(bazaarResourceServerExtension);
+  const app = express();
+  app.use(paymentMiddleware({
+    "GET /forecast/:city": {
+      resource: `${origin}/forecast/kyiv`,
+      accepts: [EOA_SCHEME, SCHEME].map((scheme) => ({ scheme, network: NETWORK, payTo: listingAccount.address, price: "$0.01" })),
+      extensions: { "incentiv-listing": {}, ...declareDiscoveryExtension({ output: { example: { city: "Kyiv" } } }) },
+    },
+  }, resource));
+  app.get("/forecast/:city", (_req, res) => { res.json({ ok: true }); });
+  const { base, close } = await serve(app);
+  try {
+    const url = `${base}/forecast/kyiv`;
+    const prompt = await fetch(url);
+    assert.equal(prompt.status, 402);
+    const { accepts, resource: resourceInfo, extensions } = decodePaymentRequiredHeader(prompt.headers.get("payment-required")!);
+    const proof = extensions?.["incentiv-listing"] as { info: { signatures: object } };
+    assert.equal(Object.keys(proof.info.signatures).length, 2);
+    assert.equal((extensions?.bazaar as { routeTemplate: string }).routeTemplate, "/forecast/:city");
+    await prompt.text();
+    for (const accepted of accepts) {
+      const headers = { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted, resource: resourceInfo, extensions, payload: {} }) };
+      const paid = await fetch(url, { headers });
+      assert.equal(paid.status, 200);
+      await paid.text();
+    }
+    assert.deepEqual(quoteStatuses, [EOA_SCHEME, SCHEME].map((scheme) => ({ scheme, status: "success" })));
+    assert.equal(catalog.list({}).items[0]?.resource, `${origin}/forecast/:city`);
+  } finally {
+    await close();
+  }
+});
+
+type ListingProof = { info: { expiresAt: number; signatures: Record<string, string> } };
+/** A merchant on the stock Express middleware that signs its listing with `sign`; its facilitator takes any payment. */
+async function signingMerchant(
+  sign: (data: Parameters<typeof listingAccount.signTypedData>[0]) => Promise<Hex>,
+  declared: unknown = {},
+  otherExtension?: ResourceServerExtension,
+) {
+  const origin = "https://api.example.com";
+  const extensions = {
+    ...declareDiscoveryExtension({ output: { example: { city: "Kyiv" } } }),
+    ...(otherExtension ? { [otherExtension.key]: {} } : {}),
+    "incentiv-listing": declared,
+  };
+  const resource = new x402ResourceServer({
+    getSupported: async () => ({
+      kinds: [EOA_SCHEME, SCHEME].map((scheme) => ({ x402Version: 2, scheme, network: NETWORK })),
+      extensions: Object.keys(extensions),
+      signers: {},
+    }),
+    verify: async () => ({ isValid: true }),
+    settle: async () => ({ success: true, transaction: `0x${"11".repeat(32)}`, network: NETWORK }),
+  });
+  resource.register(NETWORK, new IncentivEoaTxScheme());
+  resource.register(NETWORK, new IncentivUserOpScheme());
+  resource.registerExtension(bazaarResourceServerExtension);
+  if (otherExtension) resource.registerExtension(otherExtension);
+  resource.registerExtension(createMerchantListingExtension(listingAccount.address, sign, origin));
+  const app = express();
+  app.use(paymentMiddleware({
+    "GET /forecast/:city": {
+      resource: `${origin}/forecast/kyiv`,
+      accepts: [EOA_SCHEME, SCHEME].map((scheme) => ({ scheme, network: NETWORK, payTo: listingAccount.address, price: "$0.01" })),
+      extensions,
+    },
+  }, resource));
+  app.get("/forecast/:city", (_req, res) => { res.json({ ok: true }); });
+  // Allow the buyer to echo a large payment challenge while testing the client's default response limit.
+  const server = createServer({ maxHeaderSize: 32 * 1024 }, app).listen(0);
+  await new Promise<void>((ok) => server.once("listening", () => ok()));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/forecast/kyiv`,
+    // A request stuck on the signer must not keep the test open.
+    close: () => { server.closeAllConnections(); return new Promise<void>((ok) => server.close(() => ok())); },
+  };
+}
+
+test("a paid request does not wait for the merchant's signer, and a stalled signer leaves the 402 without a proof", { timeout: 30_000 }, async () => {
+  let stalled = false;
+  let calls = 0;
+  const { url, close } = await signingMerchant((data) => {
+    calls++;
+    return stalled ? new Promise<Hex>(() => {}) : listingAccount.signTypedData(data);
+  });
+  try {
+    const prompt = await fetch(url);
+    const { accepts, resource: resourceInfo, extensions } = decodePaymentRequiredHeader(prompt.headers.get("payment-required")!);
+    await prompt.text();
+    assert.equal(Object.keys((extensions!["incentiv-listing"] as ListingProof).info.signatures).length, 2);
+    assert.equal(calls, 2);
+    // The signer stops answering after the buyer got its proof: the payment is still served.
+    stalled = true;
+    const headers = { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted: accepts[0]!, resource: resourceInfo, extensions, payload: {} }) };
+    const paid = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+    assert.equal(paid.status, 200);
+    await paid.text();
+    assert.equal(calls, 2, "a paid request asks the signer for nothing");
+    // A new buyer still gets a payment challenge, without a listing proof.
+    const started = Date.now();
+    const again = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    assert.equal(again.status, 402);
+    const proof = decodePaymentRequiredHeader(again.headers.get("payment-required")!).extensions!["incentiv-listing"];
+    await again.text();
+    assert.deepEqual(proof, {});
+    assert.ok(Date.now() - started < LISTING_SIGN_MS + 2_000, "the 402 waited for the signer only up to its limit");
+  } finally {
+    await close();
+  }
+});
+
+test("a paid request is served whatever the route declares under incentiv-listing", async () => {
+  for (const declared of [{}, { note: 1 }, true]) {
+    const { url, close } = await signingMerchant((data) => listingAccount.signTypedData(data), declared);
+    try {
+      const prompt = await fetch(url);
+      const { accepts, resource: resourceInfo, extensions } = decodePaymentRequiredHeader(prompt.headers.get("payment-required")!);
+      await prompt.text();
+      assert.equal(Object.keys((extensions!["incentiv-listing"] as ListingProof).info.signatures).length, 2);
+      const headers = { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted: accepts[0]!, resource: resourceInfo, extensions, payload: {} }) };
+      const paid = await fetch(url, { headers });
+      assert.equal(paid.status, 200, `declared ${JSON.stringify(declared)}: ${await paid.text()}`);
+    } finally {
+      await close();
+    }
+  }
+});
+
+test("timed-out listing signatures occupy signer slots until the callback finishes", async () => {
+  const quote = req(listingAccount.address);
+  const p = payload("https://api.example.com/busy", bazaar(), quote.payTo) as PaymentPayload;
+  const stalled: { signal: AbortSignal; release: (signature: Hex) => void }[] = [];
+  let recovered = false;
+  const extension = createMerchantListingExtension(listingAccount.address, (data, signal) => {
+    if (recovered) return listingAccount.signTypedData(data);
+    return new Promise<Hex>((release) => { stalled.push({ signal, release }); });
+  }, "https://api.example.com");
+  const proof = () => extension.enrichPaymentRequiredResponse!({}, {
+    requirements: [quote], resourceInfo: p.resource!, error: "Payment required",
+    paymentRequiredResponse: { x402Version: 2, resource: p.resource!, accepts: [quote], extensions: p.extensions },
+  });
+
+  const inFlight = Array.from({ length: LISTING_MAX_PENDING_SIGNATURES }, proof);
+  assert.equal(await proof(), undefined, "there is no signer queue");
+  assert.equal(stalled.length, LISTING_MAX_PENDING_SIGNATURES);
+  assert.deepEqual(await Promise.all(inFlight), Array(LISTING_MAX_PENDING_SIGNATURES).fill(undefined));
+  assert.ok(stalled.every(({ signal }) => signal.aborted));
+  assert.equal(await proof(), undefined, "the callbacks are still pending even though their 402s were sent");
+  assert.equal(stalled.length, LISTING_MAX_PENDING_SIGNATURES);
+  for (const { release } of stalled) release("0x");
+  recovered = true;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(Object.keys((await proof() as ListingProof).info.signatures).length, 1);
+});
+
+test("x402 logs a failed signer and still sends the payment challenge", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  let calls = 0;
+  const { url, close } = await signingMerchant(() => {
+    const error = new Error("signer unavailable");
+    if (++calls === 1) return Promise.reject(error);
+    throw error;
+  }, true);
+  try {
+    const prompt = await fetch(url);
+    assert.equal(prompt.status, 402);
+    const { accepts, resource, extensions } = decodePaymentRequiredHeader(prompt.headers.get("payment-required")!);
+    await prompt.text();
+    assert.equal(accepts.length, 2);
+    assert.equal(calls, 2);
+    assert.deepEqual(extensions!["incentiv-listing"], {});
+    assert.ok(warn.mock.calls.some(({ arguments: [message] }) => /incentiv-listing.*signer unavailable/.test(String(message))));
+    const paid = await fetch(url, {
+      headers: { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted: accepts[0]!, resource, extensions, payload: {} }) },
+    });
+    assert.equal(paid.status, 200);
+    await paid.text();
+  } finally {
+    await close();
+  }
+});
+
+test("a listing proof never takes the PAYMENT-REQUIRED header past 8 KiB", async () => {
+  const quote = req(listingAccount.address);
+  const op = { ...quote, scheme: SCHEME, extra: { entryPoint: MAINNET.entryPoint } };
+  const declaration = bazaar();
+  (declaration.info as { output: { example: unknown } }).output.example = { text: "x".repeat(2_000) };
+  const p = payload("https://api.example.com/large", declaration, quote.payTo) as PaymentPayload;
+  const response = { x402Version: 2, error: "Payment required", resource: p.resource!, accepts: [quote, op], extensions: p.extensions };
+  const prove = async (bytes: number) => {
+    const extension = createMerchantListingExtension(listingAccount.address, async () => `0x${"ab".repeat(bytes)}`, "https://api.example.com");
+    const proof = await extension.enrichPaymentRequiredResponse!({}, {
+      requirements: response.accepts, resourceInfo: response.resource, error: response.error, paymentRequiredResponse: response,
+    }) as ListingProof | undefined;
+    const header = encodePaymentRequiredHeader({ ...response, extensions: { ...response.extensions, "incentiv-listing": proof ?? {} } });
+    return { signatures: Object.keys(proof?.info.signatures ?? {}).length, bytes: header.length };
+  };
+  const unsigned = encodePaymentRequiredHeader(response).length;
+  assert.ok(unsigned < LISTING_HEADER_BYTES);
+  assert.equal((await prove(65)).signatures, 2);
+  // Large account signatures: as many as fit are kept, in the order of the payment options.
+  for (const bytes of [1_000, 2_048]) {
+    const { signatures, bytes: size } = await prove(bytes);
+    assert.ok(size <= LISTING_HEADER_BYTES, `${bytes}-byte signatures made a ${size}-byte header`);
+    assert.equal(signatures, bytes === 1_000 ? 1 : 0);
+  }
+});
+
+test("the merchant only includes signer output the facilitator can check", async () => {
+  const quote = req(listingAccount.address);
+  const op = { ...quote, scheme: SCHEME, extra: { entryPoint: MAINNET.entryPoint } };
+  const p = payload("https://api.example.com/signatures", bazaar(), quote.payTo) as PaymentPayload;
+  const response = { x402Version: 2, error: "Payment required", resource: p.resource!, accepts: [quote, op], extensions: p.extensions };
+  for (const invalid of ["0x123", "0xzz", `0x${"ab".repeat(2_049)}`] as const) {
+    let calls = 0;
+    const extension = createMerchantListingExtension(listingAccount.address, async () => calls++ === 0 ? invalid : "0x", "https://api.example.com");
+    const proof = await extension.enrichPaymentRequiredResponse!({}, {
+      requirements: response.accepts, resourceInfo: response.resource, error: response.error, paymentRequiredResponse: response,
+    }) as ListingProof;
+    assert.deepEqual(Object.values(proof.info.signatures), ["0x"]);
+  }
+});
+
+test("a listing declared last budgets the encoded 402 after other response hooks run", async () => {
+  const padding = "x".repeat(2_000);
+  const { url, close } = await signingMerchant(async () => `0x${"ab".repeat(1_000)}`, {}, {
+    key: "other-extension",
+    enrichPaymentRequiredResponse: async () => ({ info: { padding } }),
+  });
+  try {
+    const prompt = await fetch(url);
+    assert.equal(prompt.status, 402);
+    const header = prompt.headers.get("payment-required")!;
+    const { accepts, resource, extensions } = decodePaymentRequiredHeader(header);
+    await prompt.text();
+    assert.deepEqual(extensions!["other-extension"], { info: { padding } });
+    assert.equal(Object.keys((extensions!["incentiv-listing"] as ListingProof).info.signatures).length, 1, `header is ${header.length} bytes`);
+    assert.ok(header.length <= LISTING_HEADER_BYTES, `the Express header is ${header.length} bytes`);
+    const paid = await fetch(url, {
+      headers: { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted: accepts[0]!, resource, extensions, payload: {} }) },
+    });
+    assert.equal(paid.status, 200);
+    await paid.text();
+  } finally {
+    await close();
+  }
+});
+
+test("a 402 near the client's header limit stays readable and payable without a listing proof", async () => {
+  let padding = "";
+  const { url, close } = await signingMerchant((data) => listingAccount.signTypedData(data), true, {
+    key: "other-extension",
+    enrichPaymentRequiredResponse: async () => ({ info: { padding } }),
+  });
+  try {
+    const small = await fetch(url);
+    const unsigned = decodePaymentRequiredHeader(small.headers.get("payment-required")!);
+    await small.text();
+    unsigned.extensions!["incentiv-listing"] = {};
+    padding = "x".repeat(Math.floor((16_100 - encodePaymentRequiredHeader(unsigned).length) * 3 / 4));
+    unsigned.extensions!["other-extension"] = { info: { padding } };
+
+    const prompt = await fetch(url);
+    assert.equal(prompt.status, 402);
+    const header = prompt.headers.get("payment-required")!;
+    await prompt.text();
+    assert.ok(header.length > 16_000);
+    assert.equal(header, encodePaymentRequiredHeader(unsigned), "an optional proof must add no bytes here");
+    const { accepts, resource, extensions } = decodePaymentRequiredHeader(header);
+    const paid = await fetch(url, {
+      headers: { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted: accepts[0]!, resource, extensions, payload: {} }) },
+    });
+    assert.equal(paid.status, 200);
+    await paid.text();
+  } finally {
+    await close();
+  }
+});
+
+test("merchant proof expiry is enforced before and after authorization", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-proof-expiry-", { maxEntriesPerPayTo: 1 });
+  const now = Math.floor(Date.now() / 1_000) * 1_000;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const catalog = open(Date.now);
+  const quote = req();
+  const target = payload("https://api.example.com/incumbent") as PaymentPayload;
+  const changed = { ...target, resource: { ...target.resource!, description: "Different description" } };
+  const waiting = payload("https://api.example.com/waiting") as PaymentPayload;
+  let contractChecks = 0;
+  let delay = 0;
+  const client = contractAccount(() => {
+    contractChecks++;
+    t.mock.timers.tick(delay);
+    return "0x1626ba7e";
+  });
+  assert.equal((await catalog.recordVerified(await signListing(target, quote, merchant), quote, addr(23), client)).status, "success");
+  assert.equal((await catalog.recordVerified(await signListing(waiting, quote, merchant), quote, addr(24), client)).status, "rejected");
+  catalog.flush();
+  const before = readFileSync(path, "utf8");
+
+  const details: (string | undefined)[] = [];
+  for (const signedAt of [now - 301_000, now - 300_000, now + 11_000]) {
+    t.mock.timers.setTime(signedAt);
+    const signed = await signListing(changed, quote, merchant);
+    t.mock.timers.setTime(now);
+    const status = await catalog.recordVerified(signed, quote, addr(25), client);
+    assert.equal(status.rejectedReason, "a valid merchant listing signature is required");
+    details.push(status.detail);
+  }
+  // The log tells a merchant's clock from a tampered listing.
+  assert.deepEqual(details, ["the listing proof has expired", "the listing proof has expired", "the listing proof expires too late; the merchant's clock may be ahead"]);
+  assert.equal(contractChecks, 2);
+  const signed = await signListing(waiting, quote, merchant);
+  delay = 300_000;
+  assert.equal((await catalog.recordVerified(signed, quote, addr(25), client)).detail, "the listing proof expired during the check");
+  assert.equal(contractChecks, 3);
+  catalog.flush();
+  assert.equal(readFileSync(path, "utf8"), before);
+});
+
+test("a signed listing serves its payTo and asset checksummed, whatever casing the settle sends", async () => {
+  const catalog = new Catalog();
+  const client = { request: async () => "0x" } as never;
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/cased", bazaar(), quote.payTo) as PaymentPayload, quote);
+  const recased = { ...quote, payTo: `0x${listingAccount.address.slice(2).toUpperCase()}`, asset: MAINNET.usdc.toLowerCase() };
+  assert.equal((await catalog.recordVerified(signed, recased, addr(23), client)).status, "success");
+  const [served] = catalog.list({}).items[0]!.accepts;
+  assert.equal(served!.payTo, viem.getAddress(listingAccount.address));
+  assert.equal(served!.asset, viem.getAddress(MAINNET.usdc));
+  // Any other address is signed as written, so another casing is another listing.
+  const op = { ...quote, scheme: SCHEME, extra: { entryPoint: MAINNET.entryPoint } };
+  const signedOp = await signListing(payload("https://api.example.com/op", bazaar(), quote.payTo) as PaymentPayload, op);
+  const lowered = { ...op, extra: { entryPoint: MAINNET.entryPoint.toLowerCase() } };
+  assert.equal((await catalog.recordVerified(signedOp, lowered, addr(23), client)).status, "rejected");
+  assert.equal((await catalog.recordVerified(signedOp, op, addr(23), client)).status, "success");
+});
+
+test("signed quotes only combine when their signed listing details match, including after reload", async (t) => {
+  const { open } = catalogOnDisk(t, "x402-signed-versions-");
+  const now = Date.now();
+  const clock = () => now;
+  const catalog = open(clock);
+  const client = { request: async () => "0x" } as never;
+  const quote = req(listingAccount.address);
+  const op = { ...quote, scheme: SCHEME, extra: { entryPoint: MAINNET.entryPoint } };
+  const resource = "https://api.example.com/signed-versions";
+  const declaration = (example: string) => {
+    const ext = bazaar();
+    (ext.info as { output: { example: unknown } }).output.example = { address: example };
+    return payload(resource, ext, quote.payTo) as PaymentPayload;
+  };
+  const lower = declaration(listingAccount.address.toLowerCase());
+  const checksummed = declaration(listingAccount.address);
+  const eoaProof = await signListing(lower, quote);
+  const opProof = await signListing(checksummed, op);
+  assert.equal((await catalog.recordVerified(eoaProof, quote, addr(23), client)).status, "success");
+  assert.equal((await catalog.recordVerified(opProof, op, addr(24), client)).status, "rejected");
+  assert.deepEqual(catalog.list({}).items[0]!.accepts.map((a) => a.scheme), [quote.scheme]);
+
+  catalog.flush();
+  const reopened = open(clock);
+  assert.equal((await reopened.recordVerified(opProof, op, addr(25), client)).status, "success");
+  assert.deepEqual(reopened.list({}).items[0]!.accepts.map((a) => a.scheme), [op.scheme]);
+  const matchingEoaProof = await signListing(checksummed, quote);
+  assert.equal((await reopened.recordVerified(matchingEoaProof, quote, addr(26), client)).status, "success");
+  assert.deepEqual(reopened.list({}).items[0]!.accepts.map((a) => a.scheme), [quote.scheme, op.scheme]);
+  reopened.flush();
 });
 
 test("the service reads and writes catalog.json only with DISCOVERY=on, refuses any other value, and answers JSON for paths it does not serve", { timeout: 60_000 }, async (t) => {

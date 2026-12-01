@@ -2,9 +2,13 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rea
 import { mkdir, open, rm } from "node:fs/promises";
 import { isIP } from "node:net";
 import { basename, dirname, join } from "node:path";
-import { SCHEME } from "../constants.js";
+import { NETWORK, SCHEME } from "../constants.js";
 import { logMessage, logToStderr } from "../decode.js";
-import type { PaymentPayload, PaymentRequirements } from "@x402/core/types";
+import { SettleDeadlineError, withDeadline } from "../userop.js";
+import { encodePaymentRequiredHeader } from "@x402/core/http";
+import type { PaymentPayload, PaymentRequirements, ResourceServerExtension } from "@x402/core/types";
+import { getAddress, keccak256, stringToHex, type Address, type Hex, type PublicClient } from "viem";
+import { LISTING_CHECK_MS, LISTING_CLOCK_SKEW_SECONDS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_PROOF_TTL_SECONDS, LISTING_SIGN_MS, MERCHANT_LISTING_EXTENSION, isListingSignature, listingDigest, listingTypedData, verifyMerchantListing } from "./merchant-listing.js";
 import { extractDiscoveryInfo, isValidIconUrl, isValidServiceName, sanitizeTags, validateDiscoveryExtensionSpec } from "@x402/extensions/bazaar";
 
 /**
@@ -194,21 +198,22 @@ export interface ListParams {
 const MAX_LIMIT = 100;
 
 /**
- * Limits on what a payer can put in the catalog. Anyone who settles a USDC payment of at least one atomic unit,
- * even to themselves, can add an entry, and anyone who pays a payTo can update that payTo's entry for a resource.
- * Listings are therefore untrusted; clients pay what the resource's live 402 asks.
+ * Limits on what the catalog keeps. Anyone who settles a USDC payment of at least one atomic unit, even to
+ * themselves, can add an entry or update one. In a facilitator the details must carry the payTo's signature
+ * (`recordVerified`), so a payer chooses only which of the merchant's signed listings to pay for; a standalone
+ * catalog (`record`) takes them from whoever pays. Listings stay untrusted; clients pay what the live 402 asks.
  *
  * Self-payments (payer is payTo) never add strength. When a payTo or the catalog is full, a new entry takes the
  * place of the weakest one only if it is stronger, or if the weakest has not been paid for `staleMs`; a tie keeps
  * the incumbent. A refused entry's strength is remembered for `staleMs`, saved with the catalog, so a real route
  * keeps gaining strength from each customer until it gets in.
  *
- * An entry's details (description, schema, listed price) come from whoever pays, so each version is scored by
- * the USDC recently paid for it (halving every `versionHalfLifeMs`), and the best-scored one is served; a tie
- * keeps the one served. Replacing a merchant's listing costs more than the route recently earned, paid to the
- * merchant, and the merchant's own new declaration takes over as its customers pay for it. How a sale was paid
- * (scheme, extra, timeout) and a dynamic route's pathParams are not part of a version; a listing shows one way to
- * pay per scheme paid in the last `staleMs`.
+ * An entry's details (description, schema, listed price) can differ between payments, as a merchant changes its
+ * declaration or a route's price varies, so each version is scored by the USDC recently paid for it (halving
+ * every `versionHalfLifeMs`), and the best-scored one is served; a tie keeps the one served. Replacing a merchant's
+ * listing costs more than the route recently earned, paid to the merchant, and the merchant's own new declaration
+ * takes over as its customers pay for it. How a sale was paid (scheme, extra, timeout) and a dynamic route's
+ * pathParams are not part of a version; a listing shows one way to pay per scheme paid in the last `staleMs`.
  *
  * - Within a payTo, strength is the USDC paid to that payTo for the entry, with no cap. Pushing out a merchant's
  *   routes costs more than they earn, and that money goes to the merchant; a new route gets in once it has earned
@@ -287,10 +292,11 @@ const storedPaidAmount = (x: unknown) => typeof x === "string" && /^\d{1,80}$/.t
 /**
  * JSON for comparing declarations, not for display: object keys sorted and addresses lowercased, so the same
  * declaration with its keys in another order, or an address in another casing, compares equal. Array order counts.
+ * With `normalizeAddresses` false, addresses are kept as written: the form a merchant's listing signature covers.
  */
-function canonical(value: unknown): string {
+function canonical(value: unknown, normalizeAddresses = true): string {
   const walk = (v: unknown): unknown => {
-    if (typeof v === "string") return /^0x[0-9a-fA-F]{40}$/.test(v) ? v.toLowerCase() : v;
+    if (typeof v === "string") return normalizeAddresses && /^0x[0-9a-fA-F]{40}$/.test(v) ? v.toLowerCase() : v;
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === "object") {
       // No prototype, so a "__proto__" key from JSON is an ordinary key and takes part in the comparison.
@@ -315,11 +321,12 @@ function withoutPayMethod(a: PaymentRequirements): PaymentRequirements {
  * What identifies a version: the listing's details, not how a sale was paid. The payment time differs on every
  * sale, and a route that offers both schemes is paid with either (each with its own `extra` and timeout), so those
  * are left out; the sale's own values are what is served. (`info.input.pathParams` never reach here: normalize
- * drops them.)
+ * drops them.) Merchant-signed entries already have checksummed payTo and asset, and every other string in
+ * the signed details must compare as written before quotes can be combined.
  */
-function fingerprint(e: DiscoveryEntry): string {
+function fingerprint(e: DiscoveryEntry, merchantVerified: boolean): string {
   const a = e.accepts[0];
-  return canonical({ ...e, lastUpdated: undefined, accepts: a ? [withoutPayMethod(a)] : e.accepts });
+  return canonical({ ...e, lastUpdated: undefined, accepts: a ? [withoutPayMethod(a)] : e.accepts }, !merchantVerified);
 }
 
 /** When each scheme listed for a version was last paid, in ms. */
@@ -336,11 +343,94 @@ function floorOf(e: DiscoveryEntry): number {
 }
 export type CatalogLog = (line: Record<string, unknown>) => void;
 
+type RecordStatus = { status: "success" | "rejected"; rejectedReason?: string; detail?: string };
+type PreparedListing = { key: string; entry: DiscoveryEntry; method: string };
+type ListingDeclaration = Pick<PaymentPayload, "x402Version" | "resource" | "extensions">;
+
+const rejected = (rejectedReason: string, detail?: string): RecordStatus =>
+  ({ status: "rejected", rejectedReason, ...(detail ? { detail: detail.slice(0, 500) } : {}) });
+
+function typedData({ entry, method }: PreparedListing, expiresAt: number) {
+  const { lastUpdated: _lastUpdated, accepts, ...details } = entry;
+  const [quote] = accepts;
+  const payTo = getAddress(quote!.payTo.toLowerCase());
+  const requirements = { ...quote, payTo: payTo.toLowerCase(), asset: quote!.asset.toLowerCase() };
+  return listingTypedData(entry.resource, method, payTo, keccak256(stringToHex(canonical({ ...details, accepts: [requirements] }, false))), expiresAt);
+}
+
+/** Signs the normalized Bazaar listing for each Incentiv quote paid to this merchant. */
+export function createMerchantListingExtension(
+  payTo: Address,
+  sign: (data: ReturnType<typeof listingTypedData>, signal: AbortSignal) => Promise<Hex>,
+  resourceOrigin: string,
+): ResourceServerExtension {
+  const merchant = getAddress(payTo);
+  const configured = new URL(resourceOrigin);
+  const origin = configured.origin;
+  if (!isSafePublicHttpsUrl(resourceOrigin) || configured.href !== `${origin}/`) {
+    throw new Error("merchant listing signing requires a public HTTPS resource origin");
+  }
+  let pendingSignatures = 0;
+  return {
+    key: MERCHANT_LISTING_EXTENSION,
+    dynamicInfoFields: ["expiresAt", "signatures"],
+    // A route declaration enables the extension. Every unsigned response uses the same object marker.
+    enrichDeclaration: () => ({}),
+    async enrichPaymentRequiredResponse(_declaration, { error, paymentRequiredResponse }) {
+      // The paid request already carries its 402's echo. The empty object matches the marker and signed
+      // proofs, since x402 ignores both fields in a proof when comparing echoes.
+      if (error === undefined) return {};
+      const now = new Date();
+      const expiresAt = Math.floor(now.getTime() / 1000) + LISTING_PROOF_TTL_SECONDS;
+      const listings: ReturnType<typeof listingTypedData>[] = [];
+      for (const requirements of paymentRequiredResponse.accepts) {
+        if (requirements.network !== NETWORK || requirements.payTo.toLowerCase() !== merchant.toLowerCase()) continue;
+        const listing = prepareListing(paymentRequiredResponse, requirements, now);
+        if ("status" in listing || new URL(listing.entry.resource).origin !== origin) continue;
+        listings.push(typedData(listing, expiresAt));
+      }
+      // Leave the payment challenge usable when the signer is busy. Work that ignores cancellation still
+      // occupies its slot until it finishes, so timeouts cannot grow the signer's backlog.
+      if (!listings.length || pendingSignatures + listings.length > LISTING_MAX_PENDING_SIGNATURES) return;
+      const controller = new AbortController();
+      pendingSignatures += listings.length;
+      const signaturesToWaitFor = listings.map(async (data) => {
+        try {
+          return await sign(data, controller.signal);
+        } finally {
+          pendingSignatures--;
+        }
+      });
+      const signed = await withDeadline(Promise.all(signaturesToWaitFor), LISTING_SIGN_MS).catch((e: unknown) => {
+        controller.abort(e);
+        if (e instanceof SettleDeadlineError) return [];
+        throw e;
+      });
+      // Add signatures in payment-option order, within the encoded header budget left by the other extensions.
+      const signatures: Record<string, Hex> = {};
+      const proof = { info: { expiresAt, signatures } };
+      const header = () => encodePaymentRequiredHeader({
+        ...paymentRequiredResponse, extensions: { ...paymentRequiredResponse.extensions, [MERCHANT_LISTING_EXTENSION]: proof },
+      });
+      signed.forEach((signature, i) => {
+        if (!isListingSignature(signature)) return;
+        const digest = listingDigest(listings[i]!);
+        if (Object.hasOwn(signatures, digest)) return;
+        signatures[digest] = signature;
+        if (header().length > LISTING_HEADER_BYTES) delete signatures[digest];
+      });
+      if (Object.keys(signatures).length > 0) return proof;
+    },
+  };
+}
+
 /**
  * A facilitator-side catalog of paid resources. An entry is added when a payment for a resource that
- * declared the Bazaar extension settles successfully, so every listing is a resource that was actually paid for.
+ * declared the Bazaar extension settles successfully, so every listing is a resource that was actually paid for;
+ * once merchant authorization is required, only with the payTo's signature over the listing.
  */
 export class Catalog {
+  private merchantVerified = false;
   private readonly entries = new Map<string, DiscoveryEntry>();
   /** Lowercased search text per entry, built once when the entry is stored. */
   private readonly haystacks = new Map<string, string>();
@@ -388,9 +478,10 @@ export class Catalog {
     try {
       const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("the catalog file is not a JSON object");
-      const { pending: waiting, ...entries } = parsed as Record<string, Stored>;
+      const { pending: waiting, merchantVerified, ...entries } = parsed as Record<string, unknown>;
+      this.merchantVerified = merchantVerified === true;
       pending = waiting;
-      loaded = Object.entries(entries);
+      loaded = Object.entries(entries) as [string, Stored][];
     } catch (e) {
       // Each bad file is kept under its own name, so earlier evidence is not replaced.
       const aside = `${path}.corrupt-${new Date(this.clock()).toISOString().replace(/[:.]/g, "-")}`;
@@ -432,13 +523,13 @@ export class Catalog {
           const at = finiteTime(storedScoreAt) ? Math.min(storedScoreAt, now) : now;
           // A future time would be clamped again at every start, holding the score back from decaying.
           if (at !== storedScoreAt) rewritten = true;
-          const fp = fingerprint(entry);
+          const fp = fingerprint(entry, this.merchantVerified);
           // Entries from before versions were scored start from what was paid for them, at least one sale.
           this.served.set(k, { fingerprint: fp, score: finiteTime(storedScore) ? storedScore : Math.max(Number(paid), floorOf(entry)), at });
           const schemes = loadSchemeTimes(entry, storedSchemes);
           if (!sameSchemeTimes(schemes, storedSchemes)) rewritten = true;
           this.schemesPaid.set(k, schemes);
-          const { versions, adjusted } = loadVersions(k, alternatives, now, CATALOG_LIMITS.maxAlternatives, fp);
+          const { versions, adjusted } = loadVersions(k, alternatives, now, CATALOG_LIMITS.maxAlternatives, this.merchantVerified, fp);
           const restored = versions.map((v) => ({ ...v, schemesPaid: loadSchemeTimes(v.entry, v.schemesPaid, false) }));
           if (adjusted || restored.some((v, i) => !sameSchemeTimes(v.schemesPaid, versions[i]!.schemesPaid))) rewritten = true;
           this.keepAlternatives(k, restored, now);
@@ -478,90 +569,69 @@ export class Catalog {
     }
   }
 
-  /**
-   * Catalog a settled payment made by `payer`. Returns the Bazaar status for the EXTENSION-RESPONSES header.
-   * `rejectedReason` is always one of a few fixed, short strings, because it is sent to the merchant in a
-   * response header; anything derived from the payer's input goes in `detail`, for the facilitator's log only.
-   */
-  record(
-    payload: PaymentPayload,
-    requirements: PaymentRequirements,
-    now = new Date(this.clock()),
-    payer?: string,
-  ): { status: "success" | "rejected"; rejectedReason?: string; detail?: string } {
-    const rejected = (rejectedReason: string, detail?: string) => ({ status: "rejected" as const, rejectedReason, ...(detail ? { detail: detail.slice(0, 500) } : {}) });
-    const ext = payload.extensions?.bazaar as { info?: { input?: { type?: unknown } } } | undefined;
-    if (!ext || typeof ext !== "object") return rejected("no bazaar discovery info");
-    let extJson: string;
-    try {
-      extJson = JSON.stringify(ext);
-    } catch {
-      return rejected("bazaar discovery info is not plain JSON");
-    }
-    if (extJson.length > CATALOG_LIMITS.maxExtensionChars) return rejected(`bazaar discovery info is over ${CATALOG_LIMITS.maxExtensionChars} characters`);
-    // Only the fixed shape of the info is checked. The extension's own JSON schema comes from the payer, and
-    // compiling it would run the payer's regular expressions on this process (catastrophic backtracking).
-    let spec;
-    try {
-      spec = validateDiscoveryExtensionSpec(ext as never);
-    } catch (e) {
-      // The validator formats values into its messages and can throw on odd JSON (an object with toString: null).
-      return rejected("invalid bazaar discovery info", e instanceof Error ? e.message : String(e));
-    }
-    if (!spec.valid) return rejected("invalid bazaar discovery info", spec.errors?.join(", "));
-    if (ext.info?.input?.type !== "http") return rejected("only http resources are cataloged");
+  /** Clears entries from before the facilitator required merchant signatures. */
+  requireMerchantAuthorization() {
+    if (this.merchantVerified) return;
+    for (const key of this.entries.keys()) this.remove(key);
+    this.pending.clear();
+    this.merchantVerified = true;
+    this.changed();
+  }
 
-    let found;
-    try {
-      found = extractDiscoveryInfo(payload, requirements, false);
-    } catch (e) {
-      return rejected("invalid bazaar discovery info", e instanceof Error ? e.message : String(e));
-    }
-    if (!found) return rejected("no valid bazaar discovery info");
-    // The schema is served to catalog consumers, and the Bazaar SDK compiles it by default: regular expressions
-    // in it would run on their side.
-    const schemaCheck = checkSchema((ext as { schema?: unknown }).schema);
-    if (schemaCheck === "regex") return rejected("the discovery schema may not use regular expressions");
-    if (schemaCheck === "too deep") return rejected("the discovery schema is nested too deeply");
-    if (schemaCheck === "ref") return rejected("the discovery schema may not use references");
-    const d = found as unknown as {
-      resourceUrl: string;
-      method?: string;
-      description?: unknown;
-      mimeType?: unknown;
-      serviceName?: string;
-      tags?: string[];
-      iconUrl?: string;
-      discoveryInfo?: unknown;
-    };
-    // resourceUrl is already canonical: the origin plus the route template, when one was declared.
-    const url = d.resourceUrl;
-    if (!isSafePublicHttpsUrl(url) || url.length > CATALOG_LIMITS.maxUrlChars) return rejected("the resource must be a public https URL of reasonable length");
+  /** Record a sale in a standalone catalog. The facilitator enables merchant authorization. */
+  record(payload: PaymentPayload, requirements: PaymentRequirements, now = new Date(this.clock()), payer?: string): RecordStatus {
+    if (this.merchantVerified) return rejected("merchant authorization is required");
+    const listing = prepareListing(payload, requirements, now);
+    return "status" in listing ? listing : this.recordListing(listing, now, payer);
+  }
 
-    // The discovery info comes from the payer's payload, so the key includes who was paid: a payment to another
-    // address creates its own entry. Anyone who pays this payTo can still update its entry for this resource.
+  /** Record a sale whose listing the merchant signed, within a duration or the caller's remaining time. */
+  async recordVerified(
+    payload: PaymentPayload, requirements: PaymentRequirements, payer: string | undefined,
+    client: Pick<PublicClient, "request">, budget: number | (() => number) = LISTING_CHECK_MS,
+  ): Promise<RecordStatus> {
+    const started = performance.now();
+    const timeLeft = typeof budget === "number" ? () => budget - (performance.now() - started) : budget;
+    // The merchant hears only the fixed reason; the detail is for the facilitator's log.
+    const invalid = (detail: string) => rejected("a valid merchant listing signature is required", detail);
+    if (timeLeft() <= 0) return invalid("the listing check had no time left");
+    const now = new Date(this.clock());
+    const listing = prepareListing(payload, requirements, now);
+    if ("status" in listing) return listing;
+    const declaration = payload.extensions?.[MERCHANT_LISTING_EXTENSION] as {
+      info?: { expiresAt?: unknown; signatures?: Record<string, unknown> };
+    } | undefined;
+    const expiresAt = declaration?.info?.expiresAt;
+    const nowSeconds = Math.floor(now.getTime() / 1000);
+    if (requirements.network !== NETWORK) return invalid("the payment is not on Incentiv");
+    if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) return invalid("the listing proof has no expiry");
+    if (expiresAt <= nowSeconds) return invalid("the listing proof has expired");
+    if (expiresAt > nowSeconds + LISTING_PROOF_TTL_SECONDS + LISTING_CLOCK_SKEW_SECONDS) {
+      return invalid("the listing proof expires too late; the merchant's clock may be ahead");
+    }
+    if (!/^0x[0-9a-f]{40}$/i.test(requirements.payTo)) return invalid("payTo is not an address");
+    const data = typedData(listing, expiresAt);
+    const digest = listingDigest(data);
+    const signature = declaration?.info?.signatures?.[digest];
+    if (signature === undefined) return invalid("no signature for this listing: other details, or another normalization");
+    if (!isListingSignature(signature)) return invalid("the signature is not hex bytes of at most 2,048");
+    if (!(await verifyMerchantListing(client, data, digest, signature, timeLeft))) {
+      return invalid("the signature is not the payTo's, or could not be checked in time");
+    }
+    const recordedAt = new Date(this.clock());
+    if (expiresAt <= Math.floor(recordedAt.getTime() / 1000)) return invalid("the listing proof expired during the check");
+    this.requireMerchantAuthorization();
+    // The signature covers payTo and asset in any casing, so they are served checksummed: what is served is
+    // then exactly what the merchant signed.
+    const [quote] = listing.entry.accepts;
+    listing.entry.accepts = [{ ...quote!, payTo: data.message.payTo, asset: getAddress(quote!.asset.toLowerCase()) }];
+    listing.entry.lastUpdated = recordedAt.toISOString();
+    return this.recordListing(listing, recordedAt, payer);
+  }
+
+  private recordListing({ key, entry }: PreparedListing, now: Date, payer?: string): RecordStatus {
+    const requirements = entry.accepts[0]!;
     const payTo = requirements.payTo.toLowerCase();
-    const key = `${d.method ?? "GET"} ${url} ${requirements.network} ${payTo}`;
-    let entry: DiscoveryEntry | undefined;
-    try {
-      entry = normalize({
-      resource: url,
-      type: "http",
-      x402Version: payload.x402Version,
-      accepts: [requirements],
-      lastUpdated: now.toISOString(),
-      description: d.description as string | undefined,
-      mimeType: d.mimeType as string | undefined,
-      serviceName: d.serviceName,
-      tags: d.tags,
-      iconUrl: d.iconUrl,
-        extensions: { bazaar: JSON.parse(extJson) as unknown },
-      });
-    } catch (e) {
-      return rejected("invalid bazaar discovery info", e instanceof Error ? e.message : String(e));
-    }
-    if (!entry) return rejected(`the listing is over ${CATALOG_LIMITS.maxEntryChars} characters`);
-
     // Self-payments add an entry but never strength.
     const who = typeof payer === "string" && /^0x[0-9a-fA-F]{40}$/.test(payer) && payer.toLowerCase() !== payTo ? payer.toLowerCase() : undefined;
     const amount = who && typeof requirements.amount === "string" && /^\d{1,40}$/.test(requirements.amount) ? BigInt(requirements.amount) : 0n;
@@ -570,7 +640,7 @@ export class Catalog {
     this.expire(now.getTime());
     const waiting = this.entries.has(key) ? undefined : this.pending.get(key);
     const before = this.entries.has(key) ? { payers: this.payers.get(key), paid: this.paid.get(key) } : waiting;
-    const fp = fingerprint(entry);
+    const fp = fingerprint(entry, this.merchantVerified);
     const payers = addPayer(before?.payers ?? new Map(), who);
     const paid = (before?.paid ?? 0n) + amount;
     // A refused entry is admitted by a payment for its strongest version only, the rule a listed entry follows:
@@ -621,7 +691,7 @@ export class Catalog {
    * the one already served on a tie. Fewer than maxAlternatives others are kept, the lowest scored dropped.
    */
   private choose(key: string, entry: DiscoveryEntry, amount: number, now: number, earned = 0): { shown: DiscoveryEntry; served: boolean } {
-    const fp = fingerprint(entry);
+    const fp = fingerprint(entry, this.merchantVerified);
     const current = this.served.get(key);
     const shownEntry = this.entries.get(key);
     if (!current || !shownEntry) {
@@ -721,7 +791,7 @@ export class Catalog {
       if (!row || typeof row.key !== "string" || !finiteTime(row.lastPaid) || this.entries.has(row.key)) continue;
       const lastPaid = Math.min(row.lastPaid, now);
       if (lastPaid < now - CATALOG_LIMITS.staleMs) continue;
-      const { versions, adjusted: versionsAdjusted } = loadVersions(row.key, row.versions, lastPaid, CATALOG_LIMITS.maxAlternatives + 1);
+      const { versions, adjusted: versionsAdjusted } = loadVersions(row.key, row.versions, lastPaid, CATALOG_LIMITS.maxAlternatives + 1, this.merchantVerified);
       if (!versions.length) continue;
       if (lastPaid !== row.lastPaid || versionsAdjusted) adjusted = true;
       const payTo = versions[0]!.entry.accepts[0]!.payTo.toLowerCase();
@@ -943,11 +1013,86 @@ export class Catalog {
       key, payers: Object.fromEntries(row.payers), paid: String(row.paid), lastPaid: row.lastPaid,
       versions: row.versions.map(({ score, at, entry }) => ({ score, at, entry })),
     }));
-    return JSON.stringify(pending.length ? { ...out, pending } : out);
+    return JSON.stringify({ ...out, pending: pending.length ? pending : undefined, merchantVerified: this.merchantVerified || undefined });
   }
 }
 
-function loadVersions(key: string, stored: unknown, now: number, limit: number, served?: string) {
+function prepareListing(payload: ListingDeclaration, requirements: PaymentRequirements, now: Date): PreparedListing | RecordStatus {
+  const ext = payload.extensions?.bazaar as { info?: { input?: { type?: unknown } } } | undefined;
+  if (!ext || typeof ext !== "object") return rejected("no bazaar discovery info");
+  let extJson: string;
+  try {
+    extJson = JSON.stringify(ext);
+  } catch {
+    return rejected("bazaar discovery info is not plain JSON");
+  }
+  if (extJson.length > CATALOG_LIMITS.maxExtensionChars) return rejected(`bazaar discovery info is over ${CATALOG_LIMITS.maxExtensionChars} characters`);
+  // Only the fixed shape of the info is checked. The extension's own JSON schema comes from the payer, and
+  // compiling it would run the payer's regular expressions on this process (catastrophic backtracking).
+  let spec;
+  try {
+    spec = validateDiscoveryExtensionSpec(ext as never);
+  } catch (e) {
+    // The validator formats values into its messages and can throw on odd JSON (an object with toString: null).
+    return rejected("invalid bazaar discovery info", e instanceof Error ? e.message : String(e));
+  }
+  if (!spec.valid) return rejected("invalid bazaar discovery info", spec.errors?.join(", "));
+  if (ext.info?.input?.type !== "http") return rejected("only http resources are cataloged");
+
+  let found;
+  try {
+    found = extractDiscoveryInfo({ ...payload, accepted: requirements, payload: {} }, requirements, false);
+  } catch (e) {
+    return rejected("invalid bazaar discovery info", e instanceof Error ? e.message : String(e));
+  }
+  if (!found) return rejected("no valid bazaar discovery info");
+  // The schema is served to catalog consumers, and the Bazaar SDK compiles it by default: regular expressions
+  // in it would run on their side.
+  const schemaCheck = checkSchema((ext as { schema?: unknown }).schema);
+  if (schemaCheck === "regex") return rejected("the discovery schema may not use regular expressions");
+  if (schemaCheck === "too deep") return rejected("the discovery schema is nested too deeply");
+  if (schemaCheck === "ref") return rejected("the discovery schema may not use references");
+  const d = found as unknown as {
+    resourceUrl: string;
+    method?: string;
+    description?: unknown;
+    mimeType?: unknown;
+    serviceName?: string;
+    tags?: string[];
+    iconUrl?: string;
+    discoveryInfo?: unknown;
+  };
+  // resourceUrl is already canonical: the origin plus the route template, when one was declared.
+  const url = d.resourceUrl;
+  if (!isSafePublicHttpsUrl(url) || url.length > CATALOG_LIMITS.maxUrlChars) return rejected("the resource must be a public https URL of reasonable length");
+
+  const payTo = requirements.payTo.toLowerCase();
+  const method = d.method ?? "GET";
+  const key = `${method} ${url} ${requirements.network} ${payTo}`;
+  let entry: DiscoveryEntry | undefined;
+  try {
+    entry = normalize({
+    resource: url,
+    type: "http",
+    x402Version: payload.x402Version,
+    accepts: [requirements],
+    lastUpdated: now.toISOString(),
+    description: d.description as string | undefined,
+    mimeType: d.mimeType as string | undefined,
+    serviceName: d.serviceName,
+    tags: d.tags,
+    iconUrl: d.iconUrl,
+    extensions: { bazaar: JSON.parse(extJson) as unknown },
+    });
+  } catch (e) {
+    return rejected("invalid bazaar discovery info", e instanceof Error ? e.message : String(e));
+  }
+  if (!entry) return rejected(`the listing is over ${CATALOG_LIMITS.maxEntryChars} characters`);
+
+  return { key, entry, method };
+}
+
+function loadVersions(key: string, stored: unknown, now: number, limit: number, merchantVerified: boolean, served?: string) {
   const versions: (WaitingVersion & Pick<StoredVersion, "schemesPaid">)[] = [];
   if (!Array.isArray(stored)) return { versions, adjusted: stored !== undefined };
   let adjusted = false;
@@ -961,7 +1106,7 @@ function loadVersions(key: string, stored: unknown, now: number, limit: number, 
       const method = bazaar?.info?.input?.method ?? "GET";
       if (!entry || !accept || !/^0x[0-9a-f]{40}$/i.test(accept.payTo) ||
           key !== `${method} ${entry.resource} ${accept.network} ${accept.payTo.toLowerCase()}`) continue;
-      const fp = fingerprint(entry);
+      const fp = fingerprint(entry, merchantVerified);
       if (fp === served || versions.some((v) => v.fingerprint === fp)) continue;
       if (Date.parse(entry.lastUpdated) > now) entry.lastUpdated = new Date(now).toISOString();
       const at = Math.min(raw.at, now);

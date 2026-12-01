@@ -26,7 +26,7 @@ All settings are environment variables. Defaults are Incentiv mainnet.
 | `TRUST_PROXY` | unset | Set to `1` behind one load balancer (an AWS ALB), so rate limits count real client addresses. The number of proxies, or their addresses (Express syntax); `true` is refused, because it would trust a forged `X-Forwarded-For`. IPv6 clients are counted per /64. |
 | `VERIFY_PER_MINUTE` | `120` | Per-address limit on `/verify` |
 | `SETTLE_PER_MINUTE` | `60` | Per-address limit on `/settle` |
-| `DISCOVERY` | `off` | `on` enables Bazaar discovery: the catalog of paid resources, `/discovery/resources`, `/discovery/search` and the `bazaar` extension in `/supported`. Unset or empty means `off`, as for every setting here; any other value stops startup. |
+| `DISCOVERY` | `off` | `on` enables Bazaar discovery: the catalog of paid resources, `/discovery/resources`, `/discovery/search` and the `bazaar` and `incentiv-listing` extensions in `/supported`. Unset or empty means `off`, as for every setting here; any other value stops startup. |
 | `DISCOVERY_PER_MINUTE` | `120` | Per-address limit on `/discovery/resources` and `/discovery/search`, with discovery on |
 
 ## AWS notes
@@ -38,7 +38,7 @@ All settings are environment variables. Defaults are Incentiv mainnet.
 - **Damaged data files.** With discovery on, a `catalog.json` that cannot be read is moved aside and the catalog starts empty; paid requests rebuild it. A `settled.json` that cannot be read or synced stops startup on purpose: starting without it would forget which payments were already reported, and one payment could then serve two requests. A sync error names the directory that failed, on the volume or in the container's own filesystem: fix it and start again with the same file. An invalid complete journal line names its file, line number and whether it is the last complete line. Keep startup strict even for the last line: its position cannot prove that it was never synced or acknowledged. Do not discard it based only on an unclean stop. If the file is damaged, keep it, restore the latest backup of `/data` if there is one, and start again. Before startup, [prepare the backup without submission claims](#prepare-a-settlement-backup): a backup taken during settlement can hold a claim whose result was reported later, allowing that payment to be reported twice. If there is no backup, move the file aside and start: a payment settled before is then refused on retry (`already_settled`) rather than reported twice, so the payers of settles that were in flight are charged but not served.
 - **Health check.** `GET /health` returns 200 when the RPC and the bundler both answer, and 503 otherwise. The image has a built-in container health check.
 - **TLS and domain.** Terminate TLS at the load balancer and point `x402.incentiv.io` (or your chosen name) at it. Merchants set this URL as their facilitator.
-- **Shutdown.** On SIGTERM it stops accepting requests and waits up to 70 seconds, because a settle can take up to 60 seconds from its chain checks to its answer, submission included. Set the ECS stop timeout to at least 75 seconds.
+- **Shutdown.** On SIGTERM it stops accepting requests and waits up to 70 seconds, because a settle can take up to 60 seconds from its chain checks to its answer, submission and a listing's signature check included. Set the ECS stop timeout to at least 75 seconds.
 - **Logs.** One JSON line per event on stdout, with `time` and `event`. URLs in errors are cut to their host.
 
   | Event | When |
@@ -119,7 +119,7 @@ Restrict the GitHub `npm` environment to the branch `main` and tags `v*`. In the
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /supported` | Schemes and extensions on offer (`bazaar` among them, with discovery on) |
+| `GET /supported` | Schemes and extensions on offer (`bazaar` and `incentiv-listing` among them, with discovery on) |
 | `POST /verify`, `POST /settle` | The x402 facilitator API |
 | `GET /health` | RPC and bundler status |
 | `GET /discovery/resources` | With discovery on: list cataloged paid resources; filters `type`, `payTo`, `scheme`, `network`, `limit`, `offset` |
@@ -127,13 +127,15 @@ Restrict the GitHub `npm` environment to the branch `main` and tags `v*`. In the
 
 ## Discovery
 
-Discovery is optional and off by default; set `DISCOVERY=on` to enable it. With it off, the facilitator keeps no catalog and does not read or write `catalog.json`, `/discovery/*` answers 404, `/supported` does not list `bazaar`, and `/settle` sends no `EXTENSION-RESPONSES` header.
+Discovery is optional and off by default; set `DISCOVERY=on` to enable it. With it off, the facilitator keeps no catalog and does not read or write `catalog.json`, `/discovery/*` answers 404, `/supported` does not list `bazaar` or `incentiv-listing`, and `/settle` sends no `EXTENSION-RESPONSES` header.
 
 Upgrading a deployment that served discovery before it became optional: set `DISCOVERY=on` to keep it. With it off, an existing `catalog.json` stays in the data directory unused and can be deleted; if discovery is switched on later, the file is loaded again and its entries go through the current rules.
 
-`catalog.json` holds the competition as well as the listings: up to two other versions of each listing, and the routes waiting for room with up to three versions each. A version is a whole listing, at most 8,192 characters, and a character takes up to three bytes in UTF-8, so at the catalog's limits (2,000 listings and 2,000 waiting routes) the file approaches 100 MB of ASCII listings and about three times that where the text is not Latin. It is read whole at start and written whole on every save, and a save keeps the new copy beside the old one until it renames, with a flush at exit able to add a third. Size the data volume for about three times the file, and for the start-up and save time; keep room for `settled.json` beside it, because writes that fail there refuse or retry settles, as `store_error` above describes. Rolling back to a release that saved the listings alone is safe and needs no migration: it reads the file, keeps every listing and drops the waiting routes and the competing versions, which later payments earn again.
+Upgrading to the first release that requires merchant signatures: with discovery on, its first start drops every listing and waiting route in `catalog.json`, because payers wrote them, and records that in the file. The catalog is empty until merchants who sign their listings are paid again. Tell merchants beforehand: a route is listed again only once its server signs its listing (see the README).
 
-With discovery on, a resource is cataloged when a payment for it settles successfully and its route declared Bazaar discovery info (`declareDiscoveryExtension`). There is no manual registration. The merchant sees the outcome in the facilitator's `EXTENSION-RESPONSES` header: `bazaar.status` is `success` or `rejected`.
+`catalog.json` holds the competition as well as the listings: up to two other versions of each listing, and the routes waiting for room with up to three versions each. A version is a whole listing, at most 8,192 characters, and a character takes up to three bytes in UTF-8, so at the catalog's limits (2,000 listings and 2,000 waiting routes) the file approaches 100 MB of ASCII listings and about three times that where the text is not Latin. It is read whole at start and written whole on every save, and a save keeps the new copy beside the old one until it renames, with a flush at exit able to add a third. Size the data volume for about three times the file, and for the start-up and save time; keep room for `settled.json` beside it, because writes that fail there refuse or retry settles, as `store_error` above describes. Rolling back to a release that saved the listings alone is safe and needs no migration: it reads the file, keeps every listing and drops the waiting routes and the competing versions, which later payments earn again. A release from before merchant signatures also keeps the listings, but it takes unsigned listings again, so while it runs any payer can add or change one; rolling forward from it drops every listing once more, as on the first upgrade.
+
+With discovery on, a resource is cataloged when a payment for it settles successfully, its route declared Bazaar discovery info (`declareDiscoveryExtension`) and its merchant signed the listing (`createMerchantListingExtension`, see the README). There is no manual registration. The merchant sees the outcome in the facilitator's `EXTENSION-RESPONSES` header: `bazaar.status` is `success` or `rejected`.
 
 ## After deploying
 
