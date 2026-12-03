@@ -17,7 +17,7 @@ import {
   SCHEME,
 } from "../src/index.js";
 import { erc20Abi } from "../src/abi.js";
-import { createMerchant, MERCHANT_ORIGIN } from "./merchant.js";
+import { createMerchant, demoCatalog, MERCHANT_ORIGIN } from "./merchant.js";
 
 // The plain-EOA payer: the owner key's own address, the same on every chain.
 const PRICE = 10_000n; // $0.01
@@ -65,7 +65,7 @@ if (usdcStart < MIN_USDC || centStart < MIN_CENT) {
 }
 
 const store = new MemoryStore();
-const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true });
+const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true, catalog: demoCatalog(merchant) });
 const servers: Server[] = [];
 await new Promise<void>((ok) => servers.push(facilitatorApp.listen(FACILITATOR_PORT, () => ok())));
 const facilitatorUrl = `http://localhost:${FACILITATOR_PORT}`;

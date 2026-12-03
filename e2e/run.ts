@@ -17,7 +17,7 @@ import {
 } from "../src/index.js";
 import { erc20Abi } from "../src/abi.js";
 import { getOpReceipt } from "../src/userop.js";
-import { createMerchant } from "./merchant.js";
+import { createMerchant, demoCatalog } from "./merchant.js";
 
 const PRICE = 10_000n; // $0.01
 const FACILITATOR_PORT = 4120;
@@ -66,7 +66,7 @@ if (payerStart < MIN_PAYER_BALANCE) {
 
 // Facilitator and merchant, both in this process.
 const store = new MemoryStore();
-const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true });
+const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true, catalog: demoCatalog(merchant) });
 const servers: Server[] = [];
 await new Promise<void>((ok) => servers.push(facilitatorApp.listen(FACILITATOR_PORT, () => ok())));
 const facilitatorUrl = `http://localhost:${FACILITATOR_PORT}`;

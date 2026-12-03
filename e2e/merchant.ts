@@ -1,15 +1,29 @@
 import express, { type Express } from "express";
+import type { Address } from "viem";
 import type { LocalAccount } from "viem/accounts";
 import { paymentMiddleware } from "@x402/express";
 import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
 import { bazaarResourceServerExtension, declareDiscoveryExtension } from "@x402/extensions/bazaar";
-import { createMerchantListingExtension, DEFAULT_TIMEOUT_SECONDS, EOA_SCHEME, IncentivEoaTxScheme, IncentivUserOpScheme, NETWORK, SCHEME } from "../src/index.js";
+import { OriginVerifier } from "../src/facilitator/origin-verifier.js";
+import { Catalog, createMerchantListingExtension, DEFAULT_TIMEOUT_SECONDS, EOA_SCHEME, IncentivEoaTxScheme, IncentivUserOpScheme, NETWORK, SCHEME } from "../src/index.js";
 
 /**
  * The public origin the demo route is listed under. The catalog keeps only public https resources, and the merchant
  * signs listings for its configured origin alone, so the route is served on localhost but declared here.
  */
 export const MERCHANT_ORIGIN = "https://weather.example.com";
+
+/**
+ * The facilitator's catalog for a run. Nothing serves `/.well-known/x402` on the demo origin, so the catalog's
+ * origin check confirms the merchant there and nowhere else; the unit tests cover the real check.
+ */
+export function demoCatalog(payTo: Address): Catalog {
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(undefined, async (origin) =>
+    origin === MERCHANT_ORIGIN ? new Set([payTo.toLowerCase()]) : undefined,
+  ));
+  return catalog;
+}
 
 /**
  * A demo merchant: one paid, discoverable route that accepts either Incentiv scheme, built from stock x402 packages.

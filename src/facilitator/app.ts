@@ -3,6 +3,7 @@ import { x402Facilitator } from "@x402/core/facilitator";
 import { EOA_SCHEME, NETWORK, SCHEME } from "../constants.js";
 import { LISTING_CHECK_MS, MERCHANT_LISTING_EXTENSION } from "./merchant-listing.js";
 import { Catalog, QueryTooLongError } from "./catalog.js";
+import { ORIGIN_SWEEP_INTERVAL_MS } from "./origin-verifier.js";
 import { IncentivEoaTxFacilitatorScheme } from "../scheme/facilitator-eoa.js";
 import { IncentivUserOpFacilitatorScheme, type FacilitatorOptions } from "../scheme/facilitator.js";
 import { makeChain } from "../userop.js";
@@ -94,6 +95,8 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   eoaScheme: IncentivEoaTxFacilitatorScheme;
   /** The catalog in use; undefined with discovery off. */
   catalog: Catalog | undefined;
+  /** Stops the catalog's background origin checks, for an app that is being shut down. */
+  close(): void;
 } {
   // Discovery is on only for `discovery: true`. A truthy string from a setting ("off") must not turn it on, and
   // a catalog that would be ignored is a mistake worth stopping for.
@@ -109,8 +112,14 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   const eoaScheme = new IncentivEoaTxFacilitatorScheme({ ...options, log });
   const catalog = options.discovery === true ? (options.catalog ?? new Catalog(undefined, undefined, log)) : undefined;
   const facilitator = new x402Facilitator().register(NETWORK, eoaScheme).register(NETWORK, scheme);
+  let originRefresh: ReturnType<typeof setInterval> | undefined;
   if (catalog) {
     catalog.requireMerchantAuthorization();
+    catalog.requireOriginControl();
+    // Proofs are refreshed before they expire whether or not anyone reads the catalog, so a listing whose origin
+    // still confirms it never drops out between requests.
+    void catalog.refreshOriginProofs();
+    originRefresh = setInterval(() => void catalog.refreshOriginProofs(), ORIGIN_SWEEP_INTERVAL_MS).unref();
     facilitator.registerExtension({ key: "bazaar" });
     facilitator.registerExtension({ key: MERCHANT_LISTING_EXTENSION });
   }
@@ -205,6 +214,8 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     if (catalog && result.success && b.paymentPayload.extensions?.bazaar) {
       let status: Awaited<ReturnType<Catalog["recordVerified"]>>;
       try {
+        // The signature and origin checks share what is left of the settle window, less a reserve for the answer;
+        // a listing that cannot be checked in time is rejected.
         const deadline = Math.min(performance.now() + LISTING_CHECK_MS, started + settleWindowMs - SETTLE_RESPONSE_RESERVE_MS);
         status = await catalog.recordVerified(b.paymentPayload, b.paymentRequirements, result.payer, chain.client, () => deadline - performance.now());
       } catch (e) {
@@ -255,5 +266,5 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     res.status(500).json({ error: "internal_error" });
   });
 
-  return { app, scheme, eoaScheme, catalog };
+  return { app, scheme, eoaScheme, catalog, close: () => clearInterval(originRefresh) };
 }

@@ -1,8 +1,9 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, open, rm } from "node:fs/promises";
-import { isIP } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { NETWORK, SCHEME } from "../constants.js";
+import { isSafePublicHttpsUrl } from "./public-url.js";
+import { ORIGIN_SWEEP_INTERVAL_MS, OriginVerifier, originEndpoint, originOf } from "./origin-verifier.js";
 import { logMessage, logToStderr } from "../decode.js";
 import { SettleDeadlineError, withDeadline } from "../userop.js";
 import { encodePaymentRequiredHeader } from "@x402/core/http";
@@ -11,165 +12,7 @@ import { getAddress, keccak256, stringToHex, type Address, type Hex, type Public
 import { LISTING_CHECK_MS, LISTING_CLOCK_SKEW_SECONDS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_PROOF_TTL_SECONDS, LISTING_SIGN_MS, MERCHANT_LISTING_EXTENSION, isListingSignature, listingDigest, listingTypedData, verifyMerchantListing } from "./merchant-listing.js";
 import { extractDiscoveryInfo, isValidIconUrl, isValidServiceName, sanitizeTags, validateDiscoveryExtensionSpec } from "@x402/extensions/bazaar";
 
-/**
- * Validates that a resource URL is a safe public HTTPS URL.
- * Refuses non-https schemes, loopback/private/link-local/unspecified/reserved IP literals,
- * and localhost or internal/local domains (.localhost, .local, .internal).
- */
-export function isSafePublicHttpsUrl(rawUrl: string): boolean {
-  if (typeof rawUrl !== "string") return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "https:") return false;
-  let host = parsed.hostname;
-  if (!host) return false;
-  if (host.startsWith("[") && host.endsWith("]")) {
-    host = host.slice(1, -1);
-  }
-  let lower = host.toLowerCase();
-  while (lower.endsWith(".")) {
-    lower = lower.slice(0, -1);
-  }
-  if (!lower || lower === "localhost" || lower.endsWith(".localhost") || lower.endsWith(".local") || lower.endsWith(".internal")) {
-    return false;
-  }
-  const ipType = isIP(lower);
-  if (ipType === 4) {
-    const parts = lower.split(".").map(Number);
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return false;
-    return !isDisallowedIpv4(parts[0], parts[1], parts[2], parts[3]);
-  }
-  if (ipType === 6) {
-    return !isDisallowedIpv6(lower);
-  }
-  return true;
-}
-
-function isDisallowedIpv4(b0: number, b1: number, b2: number, b3: number): boolean {
-  if (b0 === 0) return true; // 0.0.0.0/8 unspecified
-  if (b0 === 10) return true; // 10.0.0.0/8 private
-  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true; // 100.64.0.0/10 carrier-grade NAT
-  if (b0 === 127) return true; // 127.0.0.0/8 loopback
-  if (b0 === 169 && b1 === 254) return true; // 169.254.0.0/16 link-local
-  if (b0 === 172 && b1 >= 16 && b1 <= 31) return true; // 172.16.0.0/12 private
-  if (b0 === 192 && b1 === 0 && b2 === 0) return true; // 192.0.0.0/24 IETF protocol assignments
-  if (b0 === 192 && b1 === 0 && b2 === 2) return true; // 192.0.2.0/24 TEST-NET-1 documentation
-  if (b0 === 192 && b1 === 168) return true; // 192.168.0.0/16 private
-  if (b0 === 198 && (b1 === 18 || b1 === 19)) return true; // 198.18.0.0/15 benchmarking
-  if (b0 === 198 && b1 === 51 && b2 === 100) return true; // 198.51.100.0/24 TEST-NET-2 documentation
-  if (b0 === 203 && b1 === 0 && b2 === 113) return true; // 203.0.113.0/24 TEST-NET-3 documentation
-  if (b0 >= 224 && b0 <= 239) return true; // 224.0.0.0/4 multicast
-  if (b0 >= 240) return true; // 240.0.0.0/4 reserved / limited broadcast (including 255.255.255.255)
-  return false;
-}
-
-function parseIpv6Words(raw: string): number[] | undefined {
-  let ip = raw;
-  const zoneIdx = ip.indexOf("%");
-  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
-  const parts = ip.split(":");
-  let emptyIdx = -1;
-  const words: number[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    if (parts[i] === "") {
-      if (emptyIdx === -1) emptyIdx = words.length;
-    } else {
-      const val = parseInt(parts[i], 16);
-      if (Number.isNaN(val) || val < 0 || val > 0xffff) return undefined;
-      words.push(val);
-    }
-  }
-  if (emptyIdx !== -1) {
-    const missing = 8 - words.length;
-    if (missing < 0) return undefined;
-    const zeros = new Array(missing).fill(0);
-    words.splice(emptyIdx, 0, ...zeros);
-  }
-  return words.length === 8 ? words : undefined;
-}
-
-function isDisallowedIpv6(raw: string): boolean {
-  const words = parseIpv6Words(raw);
-  if (!words) return true;
-  // Unspecified ::/128
-  if (words.every((w) => w === 0)) return true;
-  // Loopback ::1/128
-  if (words.slice(0, 7).every((w) => w === 0) && words[7] === 1) return true;
-  // IPv4-mapped ::ffff:0:0/96 (RFC 4291 §2.5.5.2)
-  if (words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff) {
-    const b0 = (words[6] >> 8) & 0xff;
-    const b1 = words[6] & 0xff;
-    const b2 = (words[7] >> 8) & 0xff;
-    const b3 = words[7] & 0xff;
-    return isDisallowedIpv4(b0, b1, b2, b3);
-  }
-  // IPv4-translated / SIIT ::ffff:0:0:0/96 (RFC 2765 / RFC 4291 §2.5.5.1 / RFC 6145)
-  if (words.slice(0, 4).every((w) => w === 0) && words[4] === 0xffff && words[5] === 0) {
-    const b0 = (words[6] >> 8) & 0xff;
-    const b1 = words[6] & 0xff;
-    const b2 = (words[7] >> 8) & 0xff;
-    const b3 = words[7] & 0xff;
-    return isDisallowedIpv4(b0, b1, b2, b3);
-  }
-  // IPv4-compatible ::/96 (deprecated RFC 4291)
-  if (words.slice(0, 6).every((w) => w === 0)) {
-    const b0 = (words[6] >> 8) & 0xff;
-    const b1 = words[6] & 0xff;
-    const b2 = (words[7] >> 8) & 0xff;
-    const b3 = words[7] & 0xff;
-    if (words[6] !== 0 || words[7] > 1) {
-      return isDisallowedIpv4(b0, b1, b2, b3);
-    }
-  }
-  // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
-  if (words[0] === 0x0064 && words[1] === 0xff9b && words.slice(2, 6).every((w) => w === 0)) {
-    const b0 = (words[6] >> 8) & 0xff;
-    const b1 = words[6] & 0xff;
-    const b2 = (words[7] >> 8) & 0xff;
-    const b3 = words[7] & 0xff;
-    return isDisallowedIpv4(b0, b1, b2, b3);
-  }
-  // Local-use IPv4/IPv6 translation 64:ff9b:1::/48 (RFC 8215)
-  if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 1) return true;
-  // 6to4 encapsulation 2002::/16 (RFC 3056)
-  if (words[0] === 0x2002) {
-    const b0 = (words[1] >> 8) & 0xff;
-    const b1 = words[1] & 0xff;
-    const b2 = (words[2] >> 8) & 0xff;
-    const b3 = words[2] & 0xff;
-    return isDisallowedIpv4(b0, b1, b2, b3);
-  }
-  // Unique local fc00::/7 (fc00::/8 and fd00::/8)
-  if ((words[0] & 0xfe00) === 0xfc00) return true;
-  // Link-local unicast fe80::/10
-  if ((words[0] & 0xffc0) === 0xfe80) return true;
-  // Deprecated site-local unicast fec0::/10 (RFC 3879)
-  if ((words[0] & 0xffc0) === 0xfec0) return true;
-  // Multicast ff00::/8
-  if ((words[0] & 0xff00) === 0xff00) return true;
-  // Discard prefix 100::/64
-  if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true;
-  // Benchmarking 2001:2::/48 (RFC 5180)
-  if (words[0] === 0x2001 && words[1] === 0x0002) return true;
-  // Documentation 2001:db8::/32 (RFC 3849)
-  if (words[0] === 0x2001 && words[1] === 0x0db8) return true;
-  // ORCHID 2001:10::/28 (RFC 4843)
-  if (words[0] === 0x2001 && (words[1] & 0xfff0) === 0x0010) return true;
-  // ORCHIDv2 2001:20::/28 (RFC 7343)
-  if (words[0] === 0x2001 && (words[1] & 0xfff0) === 0x0020) return true;
-  // Teredo 2001::/32 (RFC 4380)
-  if (words[0] === 0x2001 && words[1] === 0) return true;
-  // Documentation 3fff::/20 (RFC 9637)
-  if ((words[0] & 0xfff0) === 0x3ff0) return true;
-  // Only the Global Unicast space 2000::/3 (RFC 4291 §2.4) is allocated for public Internet use;
-  // all other prefixes not matched above are unallocated or reserved.
-  if ((words[0] & 0xe000) !== 0x2000) return true;
-  return false;
-}
+export { isSafePublicHttpsUrl } from "./public-url.js";
 
 /** One catalog entry in the x402 Bazaar discovery format. */
 export interface DiscoveryEntry {
@@ -431,6 +274,10 @@ export function createMerchantListingExtension(
  */
 export class Catalog {
   private merchantVerified = false;
+  private originVerifier?: OriginVerifier;
+  private refreshRunning = false;
+  private nextOriginRefresh = 0;
+  private originRefreshAfter?: string;
   private readonly entries = new Map<string, DiscoveryEntry>();
   /** Lowercased search text per entry, built once when the entry is stored. */
   private readonly haystacks = new Map<string, string>();
@@ -578,14 +425,85 @@ export class Catalog {
     this.changed();
   }
 
-  /** Record a sale in a standalone catalog. The facilitator enables merchant authorization. */
+  requireOriginControl(verifier = new OriginVerifier()) {
+    if (this.originVerifier) return;
+    this.originVerifier = verifier;
+    // Each answer an origin gives applies once, when it comes, whoever waited for it: a payment that a cached answer
+    // confirms has nothing to remove.
+    verifier.onAnswer((origin, confirmed) => this.removeUnconfirmed(origin, confirmed));
+  }
+
+  async refreshOriginProofs() {
+    const verifier = this.originVerifier;
+    if (!verifier || this.refreshRunning || !verifier.refreshSlots) return;
+    const elapsed = verifier.elapsedTime;
+    if (elapsed < this.nextOriginRefresh) return;
+    this.refreshRunning = true;
+    this.nextOriginRefresh = elapsed + ORIGIN_SWEEP_INTERVAL_MS;
+    try {
+      this.expire();
+      const origins = new Set<string>();
+      for (const entry of this.entries.values()) origins.add(originOf(entry.resource));
+      for (const row of this.pending.values()) origins.add(originOf(row.versions[0]!.entry.resource));
+      const expiring: { origin: string; expiresAt: number }[] = [];
+      const retries: string[] = [];
+      for (const origin of origins) {
+        // An origin that can never be checked is not read. Only an origin's own answer removes listings, so those an
+        // earlier release saved there stay hidden and keep their places under the catalog's usual rules.
+        if (!verifier.needsRefresh(origin) || !originEndpoint(origin)) continue;
+        const expiresAt = verifier.refreshExpiry(origin);
+        if (expiresAt === undefined) retries.push(origin);
+        else expiring.push({ origin, expiresAt });
+      }
+      expiring.sort((a, b) => a.expiresAt - b.expiresAt);
+      retries.sort();
+      const slots = verifier.refreshSlots;
+      const before = this.originRefreshAfter;
+      const next = before === undefined ? 0 : Math.max(0, retries.findIndex((origin) => origin > before));
+      const urgent = expiring.slice(0, slots - (retries.length && slots > 1 ? 1 : 0));
+      const remaining = slots - urgent.length;
+      const retryBatch = [...retries.slice(next), ...retries.slice(0, next)].slice(0, remaining);
+      this.originRefreshAfter = retryBatch.at(-1) ?? before;
+      const batch = [...urgent.map(({ origin }) => origin), ...retryBatch];
+      await Promise.all(batch.map((origin) => verifier.check(origin, true)));
+    } finally {
+      this.refreshRunning = false;
+    }
+  }
+
+  private removeUnconfirmed(origin: string, confirmed: ReadonlySet<string>) {
+    let removed = false;
+    for (const [key, entry] of this.entries) {
+      if (originOf(entry.resource) !== origin || confirmed.has(entry.accepts[0]!.payTo.toLowerCase())) continue;
+      this.remove(key);
+      removed = true;
+    }
+    for (const [key, row] of this.pending) {
+      if (originOf(row.versions[0]!.entry.resource) !== origin || confirmed.has(row.payTo)) continue;
+      this.pending.delete(key);
+      removed = true;
+    }
+    if (removed) this.changed();
+  }
+
+  /**
+   * Record a sale in a standalone catalog, one that requires neither merchant authorization nor origin control. The
+   * facilitator requires both, so its sales go through recordVerified, which checks them.
+   */
   record(payload: PaymentPayload, requirements: PaymentRequirements, now = new Date(this.clock()), payer?: string): RecordStatus {
     if (this.merchantVerified) return rejected("merchant authorization is required");
+    // A listing recorded here would take a place, and could push another out, before its origin confirms it.
+    if (this.originVerifier) {
+      return rejected("the resource origin must confirm the payment recipient", "only recordVerified checks origins");
+    }
     const listing = prepareListing(payload, requirements, now);
     return "status" in listing ? listing : this.recordListing(listing, now, payer);
   }
 
-  /** Record a sale whose listing the merchant signed, within a duration or the caller's remaining time. */
+  /**
+   * Record a sale whose listing the merchant signed, within a duration or the caller's remaining time, which
+   * the signature check and the origin check share.
+   */
   async recordVerified(
     payload: PaymentPayload, requirements: PaymentRequirements, payer: string | undefined,
     client: Pick<PublicClient, "request">, budget: number | (() => number) = LISTING_CHECK_MS,
@@ -617,6 +535,27 @@ export class Catalog {
     if (!isListingSignature(signature)) return invalid("the signature is not hex bytes of at most 2,048");
     if (!(await verifyMerchantListing(client, data, digest, signature, timeLeft))) {
       return invalid("the signature is not the payTo's, or could not be checked in time");
+    }
+    if (this.originVerifier) {
+      const origin = originOf(listing.entry.resource);
+      if (!originEndpoint(origin)) {
+        return rejected("the resource origin must confirm the payment recipient",
+          "the origin can never be checked: it has a port, a hostname ending in a dot or a non-public IP literal");
+      }
+      // The origin's answer applies when it comes. A check still running at the deadline goes on, and a denial
+      // it brings later still removes the listings it denies; only this listing is refused now.
+      const checked = this.originVerifier.check(origin, false, requirements.payTo);
+      // As with the signature, an answer that comes with no time left is late, even if it beat the timer.
+      const confirmed = await withDeadline(checked, timeLeft())
+        .then((answer) => (timeLeft() > 0 ? answer : null), () => null);
+      if (!confirmed?.has(requirements.payTo.toLowerCase())) {
+        return rejected("the resource origin must confirm the payment recipient", confirmed
+          ? "the origin denies payTo: /.well-known/x402 answers 404 or 410, or does not list it"
+          : confirmed === null
+            ? "the origin check did not finish in time"
+            : "the origin could not be checked: DNS, TLS, an answer other than a 200 JSON document in the expected form, "
+              + "or no free check slot");
+      }
     }
     const recordedAt = new Date(this.clock());
     if (expiresAt <= Math.floor(recordedAt.getTime() / 1000)) return invalid("the listing proof expired during the check");
@@ -886,6 +825,7 @@ export class Catalog {
 
   private matches(e: DiscoveryEntry, p: Omit<ListParams, "limit" | "offset">): boolean {
     if (p.type && e.type !== p.type) return false;
+    if (this.originVerifier && !this.originVerifier.confirms(originOf(e.resource), e.accepts[0]!.payTo)) return false;
     return e.accepts.some(
       (a) =>
         (!p.payTo || a.payTo.toLowerCase() === p.payTo.toLowerCase()) &&

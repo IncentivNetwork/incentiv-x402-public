@@ -58,7 +58,7 @@ app.listen(4021);
 
 ### Be discoverable
 
-Declare discovery info and sign it with the payment recipient. A facilitator with discovery on catalogs the route after a paid request carrying that signature. Agents then find it through `/discovery/resources` and `/discovery/search`. No registration is needed. Discovery is optional and off by default (`DISCOVERY=on` enables it). A facilitator that offers it lists `bazaar` and `incentiv-listing` under `extensions` in its `/supported` answer.
+Declare discovery info and sign it with the payment recipient. A facilitator with discovery on catalogs the route after a paid request carrying that signature. Publish an `application/json` document at `https://<resource-host>/.well-known/x402` with `{"network":"eip155:24101","payTo":["<merchant-address>"]}`. The facilitator checks that the resource origin confirms the recipient before listing it and rechecks the document periodically, on port 443 and without following redirects. A `404` or `410` there, or a document that leaves the recipient out, removes the origin's listings for that recipient; an outage or a page that is not that JSON only hides them until the document answers again. Agents find verified listings through `/discovery/resources` and `/discovery/search`. Discovery is optional and off by default (`DISCOVERY=on` enables it). A facilitator that offers it lists `bazaar` and `incentiv-listing` under `extensions` in its `/supported` answer.
 
 ```ts
 import { bazaarResourceServerExtension, declareDiscoveryExtension } from "@x402/extensions/bazaar";

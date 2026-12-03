@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest, type ServerResponse } from "node:http";
+import type { request as httpsRequest, RequestOptions } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, getDefaultAutoSelectFamily, setDefaultAutoSelectFamily, type AddressInfo, type Socket } from "node:net";
 import * as viem from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { PaymentPayload, PaymentRequirements, ResourceServerExtension } from "@x402/core/types";
@@ -15,13 +17,14 @@ import { paymentMiddleware } from "@x402/express";
 import { spawn } from "node:child_process";
 import express from "express";
 import { createFacilitatorApp, rateKey } from "../src/facilitator/app.js";
+import { OriginVerifier, originOf, parseOriginDocument, readOrigin, resolveOriginEndpoint } from "../src/facilitator/origin-verifier.js";
 import { Catalog, CATALOG_LIMITS, QueryTooLongError, createMerchantListingExtension } from "../src/facilitator/catalog.js";
-import { ERC1271_GAS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_SIGN_MS, listingDigest, listingTypedData } from "../src/facilitator/merchant-listing.js";
+import { ERC1271_GAS, LISTING_CHECK_MS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_SIGN_MS, listingDigest, listingTypedData } from "../src/facilitator/merchant-listing.js";
 import { CLAIM_TTL_MS, FileStore, MemoryStore, NONCE_USED_GRACE_MS, RESULT_TTL_MS } from "../src/facilitator/store.js";
 import { claimSubmission } from "../src/facilitator/claim-recovery.js";
 import { checkPaysRequirements, logMessage, PaymentError, publicMessage } from "../src/decode.js";
 import { EOA_SCHEME, IncentivEoaTxFacilitatorScheme, IncentivEoaTxScheme, IncentivUserOpFacilitatorScheme, IncentivUserOpScheme, MAINNET, NETWORK, SCHEME } from "../src/index.js";
-import { BundlerRpcError, bundlerRpc, nonceRefusal } from "../src/userop.js";
+import { BundlerRpcError, bundlerRpc, nonceRefusal, USER_AGENT } from "../src/userop.js";
 import { encodeAbiParameters, encodeEventTopics, HttpRequestError, RpcRequestError, zeroAddress, type Address, type Hex } from "viem";
 import { entryPointAbi, erc20Abi } from "../src/abi.js";
 
@@ -2787,7 +2790,13 @@ async function signListing(
 
 test("discovery on advertises Bazaar and catalogs only merchant-signed payment details", async () => {
   const rpc = await fakeBundler("0x");
-  const made = createFacilitatorApp({ discovery: true, config: { ...MAINNET, rpcUrl: rpc.url }, log: () => {} });
+  const catalog = new Catalog();
+  const origins: string[] = [];
+  catalog.requireOriginControl(new OriginVerifier(Date.now, async (origin) => {
+    origins.push(origin);
+    return new Set([listingAccount.address.toLowerCase()]);
+  }));
+  const made = createFacilitatorApp({ discovery: true, catalog, config: { ...MAINNET, rpcUrl: rpc.url }, log: () => {} });
   assert.ok(made.catalog);
   made.eoaScheme.settle = async () => ({ success: true, payer: addr(7), transaction: "0x01", network: "eip155:24101", amount: "1" }) as never;
   const { base, close } = await serve(made.app);
@@ -2804,7 +2813,9 @@ test("discovery on advertises Bazaar and catalogs only merchant-signed payment d
       return (JSON.parse(Buffer.from(r.headers.get("extension-responses") ?? "", "base64").toString()) as { bazaar: { status: string } }).bazaar.status;
     };
     assert.equal(await post(p), "rejected");
+    assert.deepEqual(origins, [], "only merchant-signed listings trigger an origin request");
     assert.equal(await post(signed), "success");
+    assert.deepEqual(origins, ["https://api.example.com"]);
     assert.equal(await post({ ...signed, resource: { ...signed.resource!, description: "tampered" } }), "rejected");
     assert.equal(await post(signed, { ...quote, amount: "2" }), "rejected");
     const wrongSigner = await signListing(payload(url, bazaar(), merchant) as PaymentPayload, req(), merchant);
@@ -2865,6 +2876,7 @@ test("a listing signature check gets only what is left of the settle window, and
     wallClock += preparationTakes;
     return Date.now();
   });
+  delayedCatalog.requireOriginControl(new OriginVerifier(undefined, async () => new Set([listingAccount.address.toLowerCase()])));
   const made = createFacilitatorApp({ discovery: true, catalog: delayedCatalog, config: { ...MAINNET, rpcUrl: rpc.url }, now: () => wallClock, log: () => {} });
   made.eoaScheme.settle = async () => {
     clock += settleTakes;
@@ -3053,6 +3065,1281 @@ test("contract merchant signatures require the ERC-1271 magic value", async (t) 
   restarted.requireMerchantAuthorization();
   assert.deepEqual(restarted.list({}).items.map((entry) => entry.resource), ["https://api.example.com/contract"]);
   assert.equal(restarted.record(p, quote).status, "rejected");
+});
+
+test("origin proof is required for admission, rechecked and removed on revocation", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-origin-proof-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "catalog.json");
+  let now = Date.now();
+  let recipient = listingAccount.address.toLowerCase();
+  const clock = () => now;
+  const read = async (_origin: string) => new Set([recipient]);
+  const quote = req(listingAccount.address);
+  const p = payload("https://api.example.com/proof", bazaar(), quote.payTo) as PaymentPayload;
+  const signed = await signListing(p, quote);
+  const client = { request: async () => "0x" } as never;
+  const unconfirmed = new Catalog(undefined, clock);
+  unconfirmed.requireOriginControl(new OriginVerifier(clock, async () => new Set([merchant.toLowerCase()])));
+  assert.equal((await unconfirmed.recordVerified(signed, quote, undefined, client)).status, "rejected");
+  assert.equal(unconfirmed.list({}).pagination.total, 0);
+
+  const catalog = new Catalog(path, clock);
+  catalog.requireOriginControl(new OriginVerifier(clock, read));
+  assert.equal((await catalog.recordVerified(signed, quote, undefined, client)).status, "success");
+  catalog.flush();
+  const restarted = new Catalog(path, clock);
+  restarted.requireOriginControl(new OriginVerifier(clock, read));
+  assert.equal(restarted.list({}).pagination.total, 0, "reopened listings wait for a live origin check");
+  await restarted.refreshOriginProofs();
+  assert.equal(restarted.list({}).pagination.total, 1);
+  now += 51 * 60_000;
+  recipient = merchant.toLowerCase();
+  await restarted.refreshOriginProofs();
+  assert.equal(restarted.list({}).pagination.total, 0, "A revoked recipient loses its catalog slot");
+  restarted.flush();
+  assert.equal(new Catalog(path, clock).list({}).pagination.total, 0);
+});
+
+test("a temporary origin outage hides an expired proof without deleting the listing", async () => {
+  let now = Date.now();
+  let offline = false;
+  const clock = () => now;
+  const read = async () => {
+    if (offline) throw new Error("DNS timeout");
+    return new Set([listingAccount.address.toLowerCase()]);
+  };
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/proof", bazaar(), quote.payTo) as PaymentPayload, quote);
+  const catalog = new Catalog(undefined, clock);
+  catalog.requireOriginControl(new OriginVerifier(clock, read));
+  const client = { request: async () => "0x" } as never;
+  assert.equal((await catalog.recordVerified(signed, quote, undefined, client)).status, "success");
+  now += 51 * 60_000;
+  offline = true;
+  await catalog.refreshOriginProofs();
+  assert.equal(catalog.list({}).pagination.total, 1, "temporary failure retains the current proof");
+  now += 10 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.equal(catalog.list({}).pagination.total, 0, "an expired proof is never served");
+  offline = false;
+  now += 30_001;
+  await catalog.refreshOriginProofs();
+  assert.equal(catalog.list({}).pagination.total, 1, "the listing recovers without another payment");
+});
+
+test("repeated origin failures cannot starve healthy origin refreshes", async () => {
+  let now = Date.now();
+  const clock = () => now;
+  const catalog = new Catalog(undefined, clock);
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  const healthy = "https://z.example.com";
+  const failing = Array.from({ length: 48 }, (_, i) => `https://a${String(i).padStart(2, "0")}.example.com`);
+  for (const origin of [...failing, healthy]) {
+    const p = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+    assert.equal((await catalog.recordVerified(await signListing(p, quote), quote, addr(39), client)).status, "success");
+  }
+
+  catalog.requireOriginControl(new OriginVerifier(clock, async (origin) => {
+    if (origin !== healthy) throw new Error("temporary outage");
+    return new Set([listingAccount.address.toLowerCase()]);
+  }));
+  // After six batches of eight, the first batch is due again, along with the healthy origin.
+  for (let batch = 0; batch < 7; batch++) {
+    await catalog.refreshOriginProofs();
+    now += 5_000;
+  }
+  assert.deepEqual(catalog.list({}).items.map(({ resource }) => resource), [`${healthy}/paid`]);
+});
+
+test("origin verification uses one public HTTPS endpoint and requires an Incentiv recipient declaration", async () => {
+  const publicAddress = { address: "8.8.8.8", family: 4 };
+  const resolved = await resolveOriginEndpoint("https://api.example.com", async () => [publicAddress]);
+  assert.equal(resolved?.endpoint.href, "https://api.example.com/.well-known/x402");
+  assert.deepEqual(resolved?.addresses, [publicAddress]);
+  const localAddress = { address: "127.0.0.1", family: 4 };
+  // A DNS answer can be wrong without the origin's say, so a non-public one fails the check without a denial.
+  assert.equal(await resolveOriginEndpoint("https://api.example.com", async () => [publicAddress, localAddress]), null);
+  const relayAddress = { address: "192.88.99.2", family: 4 };
+  assert.equal(await resolveOriginEndpoint("https://api.example.com", async () => [publicAddress, relayAddress]), null, "6a44 relay");
+  assert.equal(await resolveOriginEndpoint("https://192.88.99.2", async () => []), undefined, "as the host too");
+  assert.equal(await resolveOriginEndpoint("https://api.example.com:444", async () => [publicAddress]), undefined);
+  assert.equal(await resolveOriginEndpoint("https://[::ffff:8.8.8.8]", async () => [publicAddress]), undefined);
+  const globalV6 = { address: "2606:4700:4700::1111", family: 6 };
+  assert.deepEqual((await resolveOriginEndpoint("https://api.example.com", async () => [globalV6]))?.addresses, [globalV6]);
+  const ipv4 = ["8.8.8.8", "8.8.4.4", "1.1.1.1"].map((address) => ({ address, family: 4 }));
+  const ipv6 = ["2606:4700:4700::1111", "2606:4700:4700::1001"].map((address) => ({ address, family: 6 }));
+  // The connection may fall back on four of the addresses, alternating families from IPv4.
+  assert.deepEqual(
+    (await resolveOriginEndpoint("https://api.example.com", async () => [...ipv6, ...ipv4]))?.addresses,
+    [ipv4[0], ipv6[0], ipv4[1], ipv6[1]],
+  );
+  // 6to4 is refused even around a public IPv4 address, which the URL validator allows.
+  for (const address of ["2001::1", "2001:4:112::1", "2001:1ff::1", "2002:808:808::1"]) {
+    assert.equal(await resolveOriginEndpoint("https://api.example.com", async () => [{ address, family: 6 }]), null, address);
+    assert.equal(await resolveOriginEndpoint(`https://[${address}]`, async () => []), undefined, address);
+  }
+  assert.ok(await resolveOriginEndpoint("https://api.example.com", async () => [{ address: "2001:200::1", family: 6 }]), "2001:200::/23 is a regional registry's");
+  const noDns = async (): Promise<never> => { throw new Error("an IP literal needs no DNS"); };
+  // A server may route a hostname ending in a dot apart from the one without, so neither vouches for the other.
+  assert.equal(originOf("https://api.example.com./paid"), "https://api.example.com.");
+  assert.equal(await resolveOriginEndpoint("https://api.example.com.", noDns), undefined, "a trailing dot is never confirmed");
+  // Only the origin's own answer denies: an origin that can never be checked fails the check.
+  for (const origin of ["https://api.example.com.", "https://api.example.com:8443"]) {
+    assert.equal(await readOrigin(origin, noDns), undefined, origin);
+  }
+  assert.deepEqual((await resolveOriginEndpoint("https://8.8.4.4", noDns))?.addresses, [{ address: "8.8.4.4", family: 4 }]);
+  assert.deepEqual([...parseOriginDocument(JSON.stringify({ network: "eip155:1", payTo: [merchant] }))!], []);
+  assert.deepEqual([...parseOriginDocument(JSON.stringify({ network: "eip155:24101", payTo: [merchant] }))!], [merchant.toLowerCase()]);
+  assert.equal(parseOriginDocument("<html>"), undefined);
+  // A document the origin got wrong denies nothing: it fails the check.
+  for (const malformed of [
+    { network: "eip155:24101", payTo: [merchant, "0x1234"] },
+    { network: "eip155:24101", payTo: merchant },
+    { network: "eip155:24101", payTo: Array.from({ length: 129 }, () => merchant) },
+    { payTo: [merchant] },
+    { network: MAINNET.chainId, payTo: [merchant] },
+    { network: "eip155:", payTo: [merchant] },
+    { network: "eip155:abc", payTo: [merchant] },
+    { network: "eip155:01", payTo: [merchant] },
+    { network: "24101", payTo: [merchant] },
+    [merchant],
+    null,
+  ]) assert.equal(parseOriginDocument(JSON.stringify(malformed)), undefined, JSON.stringify(malformed)?.slice(0, 80));
+});
+
+/** A valid document for this network but for one byte that is not UTF-8, in a field the check does not read. */
+const invalidUtf8Document = (recipient: string) => Buffer.concat([
+  Buffer.from(`{"network":"eip155:24101","payTo":["${recipient}"],"note":"`), Buffer.from([0xff]), Buffer.from('"}'),
+]);
+
+test("a malformed origin document keeps the last confirmation until it expires", async () => {
+  const valid = JSON.stringify({ network: "eip155:24101", payTo: [listingAccount.address] });
+  const malformed = JSON.stringify({ network: "eip155:24101", payTo: [listingAccount.address, "0x1234"] });
+  const badNetworks = ["eip155:", "eip155:abc"].map((network) => JSON.stringify({ network, payTo: [listingAccount.address] }));
+  for (const broken of [malformed, ...badNetworks, invalidUtf8Document(listingAccount.address)]) {
+    let now = 0;
+    let body: string | Buffer = valid;
+    const catalog = new Catalog();
+    catalog.requireOriginControl(new OriginVerifier(() => now, async () => parseOriginDocument(body)));
+    const quote = req(listingAccount.address);
+    const signed = await signListing(payload("https://api.example.com/kept", bazaar(), quote.payTo) as PaymentPayload, quote);
+    assert.equal((await catalog.recordVerified(signed, quote, addr(51), { request: async () => "0x" } as never)).status, "success");
+    body = broken;
+    now += 26 * 60_000;
+    await catalog.refreshOriginProofs();
+    assert.equal(catalog.list({}).pagination.total, 1, "the proof is kept until its expiry");
+    now += 35 * 60_000;
+    assert.equal(catalog.list({}).pagination.total, 0, "an expired proof is not served");
+    body = valid;
+    now += 31_000;
+    await catalog.refreshOriginProofs();
+    assert.equal(catalog.list({}).pagination.total, 1, "the listing was never removed");
+  }
+});
+
+test("a listing saved with a URL the origin check cannot use stays hidden and keeps its place", async (t) => {
+  const { open } = catalogOnDisk(t, "x402-uncheckable-origin-");
+  const client = { request: async () => "0x" } as never;
+  const quote = req(listingAccount.address);
+  // An earlier release listed these, and the catalog still accepts them, but the origin check reads none: a port, a
+  // hostname ending in a dot, and the 6a44 relay address, which the catalog's URL rules allow.
+  const resources = ["https://api.example.com:8443/weather", "https://api.example.com./weather", "https://192.88.99.2/weather"];
+  const saved = open(Date.now);
+  for (const resource of resources) {
+    const signed = await signListing(payload(resource, bazaar(), quote.payTo) as PaymentPayload, quote);
+    assert.equal((await saved.recordVerified(signed, quote, addr(66), client)).status, "success", resource);
+  }
+  saved.flush();
+
+  const reads: string[] = [];
+  const catalog = open(Date.now);
+  catalog.requireOriginControl(new OriginVerifier(undefined, (origin) => {
+    reads.push(origin);
+    return readOrigin(origin);
+  }));
+  await catalog.refreshOriginProofs();
+  assert.equal(catalog.list({}).pagination.total, 0, "no origin confirms them");
+  catalog.flush();
+  assert.equal(open(Date.now).list({}).pagination.total, 3, "nothing denied them, so they keep their places");
+  // A new listing there is refused before any read.
+  const signed = await signListing(payload(resources[0]!, bazaar(), quote.payTo) as PaymentPayload, quote);
+  const refused = await catalog.recordVerified(signed, quote, addr(67), client);
+  assert.equal(refused.status, "rejected");
+  assert.match(refused.detail ?? "", /can never be checked/);
+  assert.deepEqual(reads, [], "an origin that can never be checked is not read");
+});
+
+test("an empty or non-public DNS answer does not revoke a previously verified origin", async () => {
+  for (const answer of [[], [{ address: "8.8.8.8", family: 4 }, { address: "10.1.2.3", family: 4 }]]) {
+    let now = Date.now();
+    const healthy = "https://api.example.com";
+    let badDns = false;
+    const recipients = new Set([listingAccount.address.toLowerCase()]);
+    const verifier = new OriginVerifier(() => now, async (origin) =>
+      badDns ? readOrigin(origin, async () => answer) : recipients,
+    );
+    assert.deepEqual(await verifier.check(healthy), recipients);
+    now += 26 * 60_000;
+    badDns = true;
+    assert.equal(await verifier.check(healthy, true), undefined);
+    assert.equal(verifier.confirms(healthy, listingAccount.address), true);
+  }
+});
+
+test("an origin check denies only on the origin's own answer, over a pinned TLS request", async () => {
+  let answer: (res: ServerResponse) => void = () => {};
+  const server = createServer((_req, res) => answer(res));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const { port } = server.address() as AddressInfo;
+  const pinned = { address: "8.8.8.8", family: 4 };
+  const sent: RequestOptions[] = [];
+  // Keeps the options the check gives node:https, then sends the request to the local server over plain HTTP.
+  const send = ((url: URL, options: RequestOptions, callback: Parameters<typeof httpRequest>[2]) => {
+    assert.equal(url.href, "https://api.example.com/.well-known/x402");
+    sent.push(options);
+    return httpRequest({ host: "127.0.0.1", port, path: url.pathname, headers: options.headers, signal: options.signal }, callback);
+  }) as unknown as typeof httpsRequest;
+  const read = (dns = [pinned]) => readOrigin("https://api.example.com", async () => dns, send);
+  const respond = (status: number, body: string | Buffer, type = "application/json") => (res: ServerResponse) =>
+    res.writeHead(status, { "content-type": type }).end(body);
+  const document = JSON.stringify({ network: "eip155:24101", payTo: [merchant] });
+  const cases: [string, (res: ServerResponse) => void, string[] | undefined][] = [
+    ["a document that lists the recipient", respond(200, document), [merchant.toLowerCase()]],
+    ["a JSON type with parameters", respond(200, document, "application/json; charset=utf-8"), [merchant.toLowerCase()]],
+    ["a document with a UTF-8 byte order mark", respond(200, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(document)])), [merchant.toLowerCase()]],
+    ["a document for another network", respond(200, JSON.stringify({ network: "eip155:1", payTo: [merchant] })), []],
+    ["404", respond(404, ""), []],
+    ["410", respond(410, ""), []],
+    ["a server error", respond(503, document), undefined],
+    ["a redirect", (res) => res.writeHead(301, { location: "https://elsewhere.example/" }).end(), undefined],
+    ["the document served as text", respond(200, document, "text/plain"), undefined],
+    ["a maintenance page", respond(200, "<html></html>", "text/html"), undefined],
+    ["a body that is not JSON", respond(200, "{\"network\":"), undefined],
+    ["a body that is not UTF-8", respond(200, invalidUtf8Document(merchant)), undefined],
+    ["a document with a malformed recipient", respond(200, JSON.stringify({ network: "eip155:24101", payTo: [merchant, "0x1234"] })), undefined],
+    ["a body over 8 KiB", respond(200, JSON.stringify({ network: "eip155:24101", payTo: [merchant], pad: "x".repeat(8_192) })), undefined],
+  ];
+  try {
+    for (const [name, reply, expected] of cases) {
+      answer = reply;
+      const result = await read();
+      assert.deepEqual(result && [...result], expected, name);
+    }
+    const options = sent[0]!;
+    assert.equal(options.rejectUnauthorized, true, "TLS is checked for the hostname");
+    assert.equal(options.agent, false);
+    assert.ok(options.signal instanceof AbortSignal, "the request has a deadline");
+    assert.deepEqual(options.headers, { accept: "application/json", "user-agent": USER_AGENT }, "the request names the facilitator");
+    const looked = await new Promise<unknown[]>((ok) => options.lookup!("api.example.com", {}, ((...args: unknown[]) => ok(args)) as never));
+    assert.deepEqual(looked, [null, "8.8.8.8", 4], "the connection goes to the validated address");
+    const all = await new Promise<unknown[]>((ok) => options.lookup!("api.example.com", { all: true }, ((...args: unknown[]) => ok(args)) as never));
+    assert.deepEqual(all, [null, [pinned]], "and to it alone");
+    const connect = options as { family?: number; autoSelectFamily?: boolean };
+    assert.deepEqual([connect.family, connect.autoSelectFamily], [undefined, false], "the check tries the addresses itself");
+
+    sent.length = 0;
+    for (const dns of [[pinned, { address: "10.0.0.5", family: 4 }], []]) assert.equal(await read(dns), undefined);
+    assert.equal(sent.length, 0, "nothing is sent for a non-public or empty DNS answer");
+
+    answer = () => {};
+    let timer: NodeJS.Timeout | undefined;
+    const hung = new Promise((resolve) => { timer = setTimeout(resolve, 3_000, "still waiting after 3 seconds"); });
+    assert.equal(await Promise.race([read(), hung]), undefined, "a request that gets no answer gives up at the deadline");
+    clearTimeout(timer);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("an origin check tries the next validated address when one does not accept the connection", async (t) => {
+  // The check tries the addresses itself, whatever Node's family autoselection default.
+  const autoSelect = getDefaultAutoSelectFamily();
+  setDefaultAutoSelectFamily(false);
+  t.after(() => setDefaultAutoSelectFamily(autoSelect));
+  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" })
+    .end(JSON.stringify({ network: "eip155:24101", payTo: [merchant] })));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address() as AddressInfo;
+  // The public addresses stand for loopback ones: nothing listens on the first, the server on the second.
+  const local: Record<string, string> = { "8.8.8.8": "127.0.0.2", "8.8.4.4": "127.0.0.1" };
+  // The check's own connection options, over plain HTTP to the local stand-ins.
+  const send = ((url: URL, options: RequestOptions, callback: Parameters<typeof httpRequest>[2]) => httpRequest({
+    ...options,
+    host: url.hostname,
+    port,
+    path: url.pathname,
+    lookup: (host, lookupOptions, done) => options.lookup!(host, lookupOptions, (error, address, family) => done(
+      error,
+      typeof address === "string" ? local[address]! : address.map((entry) => ({ ...entry, address: local[entry.address]! })),
+      family,
+    )),
+  }, callback)) as unknown as typeof httpsRequest;
+  const dns = async () => [{ address: "8.8.8.8", family: 4 }, { address: "8.8.4.4", family: 4 }];
+  const confirmed = await readOrigin("https://api.example.com", dns, send);
+  assert.deepEqual(confirmed && [...confirmed], [merchant.toLowerCase()]);
+});
+
+test("an origin check keeps an attempt that has not connected while it tries the next address", async (t) => {
+  let sockets: Socket[] = [];
+  let atAnswer: boolean[] = [];
+  const server = createServer((_req, res) => {
+    atAnswer = sockets.map((socket) => socket.destroyed);
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ network: "eip155:24101", payTo: [merchant] }));
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address() as AddressInfo;
+  const dns = async () => [{ address: "8.8.8.8", family: 4 }, { address: "8.8.4.4", family: 4 }];
+  // When each address connects, in milliseconds: -1 fails at once, undefined never connects. Then the attempts, each
+  // started at once (0) or after the 250-millisecond delay, and which sockets had ended when the answer came.
+  const cases: [string, Record<string, number | undefined>, string[], boolean[]][] = [
+    ["a slow first address with a failing second", { "8.8.8.8": 600, "8.8.4.4": -1 }, ["8.8.8.8 at 0", "8.8.4.4 at 250"], [false, true]],
+    ["a failing first address", { "8.8.8.8": -1, "8.8.4.4": 0 }, ["8.8.8.8 at 0", "8.8.4.4 at 0"], [true, false]],
+    ["a first address that never connects", { "8.8.8.8": undefined, "8.8.4.4": 0 }, ["8.8.8.8 at 0", "8.8.4.4 at 250"], [true, false]],
+  ];
+  for (const [name, connects, expected, ended] of cases) {
+    const begin = performance.now();
+    const started: string[] = [];
+    sockets = [];
+    // Each attempt reaches the local server through a stand-in host whose lookup takes the address's connect time.
+    const send = ((url: URL, options: RequestOptions, callback: Parameters<typeof httpRequest>[2]) => {
+      let address = "";
+      options.lookup!(url.hostname, {}, ((_error: unknown, ip: string) => { address = ip; }) as never);
+      // A timer can fire a fraction of a millisecond before its delay, so the split is halfway.
+      started.push(`${address} at ${performance.now() - begin < 125 ? 0 : 250}`);
+      const delay = connects[address];
+      const request = httpRequest({
+        ...options,
+        host: "stand-in.test",
+        port,
+        path: url.pathname,
+        lookup: ((_host: string, _options: unknown, done: (error: Error | null, address?: string, family?: number) => void) => {
+          if (delay === -1) process.nextTick(() => done(Object.assign(new Error("connect ENETUNREACH"), { code: "ENETUNREACH" })));
+          else if (delay !== undefined) setTimeout(() => done(null, "127.0.0.1", 4), delay);
+        }) as never,
+      }, callback);
+      request.on("socket", (socket) => sockets.push(socket));
+      return request;
+    }) as unknown as typeof httpsRequest;
+    const confirmed = await readOrigin("https://api.example.com", dns, send);
+    assert.deepEqual(confirmed && [...confirmed], [merchant.toLowerCase()], name);
+    assert.deepEqual(started, expected, name);
+    assert.deepEqual(atAnswer, ended, `${name}: the first to connect answers, and the other attempts end`);
+  }
+});
+
+test("an origin check starts the next attempt 250 milliseconds after the last, or 10 after a failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Requests that neither connect nor fail until told to.
+  const attempts: (EventEmitter & { address: string })[] = [];
+  const send = ((_url: URL, options: RequestOptions) => {
+    let address = "";
+    options.lookup!("api.example.com", {}, ((_error: unknown, ip: string) => { address = ip; }) as never);
+    const attempt = Object.assign(new EventEmitter(), { address, end: () => {}, destroy: () => {} });
+    attempts.push(attempt);
+    return attempt;
+  }) as unknown as typeof httpsRequest;
+  const dns = async () => ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"].map((address) => ({ address, family: 4 }));
+  const read = readOrigin("https://api.example.com", dns, send);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts.length, 1);
+  t.mock.timers.tick(249);
+  assert.equal(attempts.length, 1, "an attempt that has not connected has 250 milliseconds");
+  t.mock.timers.tick(1);
+  assert.equal(attempts.length, 2);
+  // RFC 8305 starts no attempt within 10 milliseconds of the one before.
+  attempts[1]!.emit("error", new Error("connect ENETUNREACH"));
+  t.mock.timers.tick(9);
+  assert.equal(attempts.length, 2, "a failure starts the next after 10 milliseconds");
+  t.mock.timers.tick(1);
+  assert.equal(attempts.length, 3);
+  t.mock.timers.tick(249);
+  assert.equal(attempts.length, 3, "the next one 250 milliseconds after that, not after the failed one");
+  t.mock.timers.tick(1);
+  assert.deepEqual(attempts.map(({ address }) => address), ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]);
+  for (const attempt of [attempts[0]!, attempts[2]!, attempts[3]!]) attempt.emit("error", new Error("connect ETIMEDOUT"));
+  assert.equal(await read, undefined, "the check fails once every attempt has");
+});
+
+test("an origin that switches protocols fails its check, and the background checks go on", async (t) => {
+  // node:http closes the socket of a 101 that switches protocols, with neither a response nor an error.
+  const sockets: Socket[] = [];
+  const server = createTcpServer((socket) => {
+    sockets.push(socket);
+    socket.on("error", () => {});
+    socket.once("data", () => socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"));
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  });
+  const { port } = server.address() as AddressInfo;
+  const send = ((url: URL, options: RequestOptions, callback: Parameters<typeof httpRequest>[2]) =>
+    httpRequest({ ...options, host: "127.0.0.1", port, path: url.pathname, lookup: undefined }, callback)) as unknown as typeof httpsRequest;
+  let now = Date.now();
+  const catalog = new Catalog(undefined, () => now);
+  const quote = req(listingAccount.address);
+  const origin = "https://api.example.com";
+  const p = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+  assert.equal((await catalog.recordVerified(await signListing(p, quote), quote, addr(46), { request: async () => "0x" } as never)).status, "success");
+  let switches = true;
+  let reads = 0;
+  const verifier = new OriginVerifier(() => now, async (checked) => {
+    reads++;
+    return switches
+      ? readOrigin(checked, async () => [{ address: "8.8.8.8", family: 4 }], send)
+      : new Set([listingAccount.address.toLowerCase()]);
+  });
+  catalog.requireOriginControl(verifier);
+  let timer: NodeJS.Timeout | undefined;
+  const stalled = new Promise((resolve) => { timer = setTimeout(resolve, 1_500, "still running after 1.5 seconds"); });
+  const pass = catalog.refreshOriginProofs().then(() => "ended");
+  assert.equal(await Promise.race([pass, stalled]), "ended", "the closed request ends the check before its deadline");
+  clearTimeout(timer);
+  assert.equal(verifier.refreshSlots, OriginVerifier.concurrency, "the check gave its slot back");
+  switches = false;
+  now += 31_000;
+  await catalog.refreshOriginProofs();
+  assert.equal(reads, 2, "the next pass reads the origin again");
+  assert.deepEqual(catalog.list({}).items.map(({ resource }) => resource), [`${origin}/paid`]);
+});
+
+test("an origin check ends at its deadline whatever its request does", async () => {
+  // A request that never answers, fails or closes.
+  const silent = (() => Object.assign(new EventEmitter(), { end: () => {}, destroy: () => {} })) as unknown as typeof httpsRequest;
+  let timer: NodeJS.Timeout | undefined;
+  const stalled = new Promise((resolve) => { timer = setTimeout(resolve, 3_000, "still waiting after 3 seconds"); });
+  const read = readOrigin("https://api.example.com", async () => [{ address: "8.8.8.8", family: 4 }], silent);
+  assert.equal(await Promise.race([read, stalled]), undefined, "the check gives up at its two-second deadline");
+  clearTimeout(timer);
+});
+
+test("origin refresh prioritizes expiring positive proofs while continuing failure retries", async () => {
+  let now = Date.now();
+  const clock = () => now;
+  const catalog = new Catalog(undefined, clock);
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  const healthy = "https://z.example.com";
+  const failing = Array.from({ length: 9 }, (_, i) => `https://a${i}.example.com`);
+  for (const origin of [...failing, healthy]) {
+    const p = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+    assert.equal((await catalog.recordVerified(await signListing(p, quote), quote, addr(44), client)).status, "success");
+  }
+  const checked: string[] = [];
+  const verifier = new OriginVerifier(clock, async (origin) => {
+    checked.push(origin);
+    if (origin !== healthy) throw new Error("temporary outage");
+    return new Set([listingAccount.address.toLowerCase()]);
+  });
+  await verifier.check(healthy);
+  checked.length = 0;
+  catalog.requireOriginControl(verifier);
+  now += 26 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.equal(checked[0], healthy);
+  assert.ok(checked.some((origin) => failing.includes(origin)));
+  now += 34 * 60_000;
+  assert.equal(catalog.list({}).items[0]?.resource, `${healthy}/paid`);
+});
+
+test("origin proofs expire and refresh after a backward wall clock correction", async (t) => {
+  const start = Date.now();
+  let elapsed = 0;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  t.mock.method(performance, "now", () => elapsed);
+  const origin = "https://api.example.com";
+  let checks = 0;
+  let authorized = true;
+  const verifier = new OriginVerifier(undefined, async () => {
+    checks++;
+    return new Set(authorized ? [listingAccount.address.toLowerCase()] : []);
+  });
+  const catalog = new Catalog();
+  catalog.requireOriginControl(verifier);
+  const quote = req(listingAccount.address);
+  const payment = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+  const signed = await signListing(payment, quote);
+  const client = { request: async () => "0x" } as never;
+  assert.equal((await catalog.recordVerified(signed, quote, addr(45), client)).status, "success");
+  await catalog.refreshOriginProofs();
+  assert.equal(checks, 1);
+
+  t.mock.timers.setTime(start - 60 * 60_000);
+  elapsed += 61 * 60_000;
+  authorized = false;
+  assert.equal(catalog.list({}).pagination.total, 0, "an expired proof is hidden despite the clock rollback");
+  await catalog.refreshOriginProofs();
+  assert.equal(checks, 2, "the clock rollback cannot postpone the refresh");
+  assert.equal(catalog.list({}).pagination.total, 0);
+});
+
+test("origin refresh checks the soonest-expiring proofs first and keeps a slot for retries", async () => {
+  let now = Date.now();
+  const clock = () => now;
+  const catalog = new Catalog(undefined, clock);
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  // One more confirmed origin than there are slots, listed latest-expiring first, and one origin that keeps failing.
+  const confirmed = Array.from({ length: OriginVerifier.concurrency + 1 }, (_, i) => `https://p${i}.example.com`);
+  const failing = "https://failing.example.com";
+  for (const origin of [...confirmed].reverse().concat(failing)) {
+    const p = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+    assert.equal((await catalog.recordVerified(await signListing(p, quote), quote, addr(46), client)).status, "success");
+  }
+  const checked: string[] = [];
+  const verifier = new OriginVerifier(clock, async (origin) => {
+    checked.push(origin);
+    if (origin === failing) throw new Error("temporary outage");
+    return new Set([listingAccount.address.toLowerCase()]);
+  });
+  // p0 is confirmed first, so its proof expires first.
+  for (const origin of confirmed) {
+    await verifier.check(origin);
+    now += 1_000;
+  }
+  checked.length = 0;
+  catalog.requireOriginControl(verifier);
+  now += 25 * 60_000;
+  await catalog.refreshOriginProofs();
+  const urgent = OriginVerifier.concurrency - 1;
+  assert.deepEqual(checked.slice(0, urgent), confirmed.slice(0, urgent), "the soonest-expiring proofs go first");
+  assert.deepEqual(checked.slice(urgent), [failing], "one slot is kept for a retry");
+});
+
+test("new listings that take every slot they may leave the background checks half, a retry included", async () => {
+  let now = Date.now();
+  const clock = () => now;
+  const catalog = new Catalog(undefined, clock);
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  const kept = OriginVerifier.concurrency - OriginVerifier.admissionSlots;
+  // A pass every three seconds at worst, each check taking its full two, in the 35 minutes before a proof expires.
+  const refreshable = (kept - 1) * (35 * 60 / 3);
+  assert.ok(refreshable >= CATALOG_LIMITS.maxEntries + CATALOG_LIMITS.maxPendingKeys, "a full catalog is refreshed in time");
+  const confirmed = Array.from({ length: kept }, (_, i) => `https://q${i}.example.com`);
+  const failing = "https://failing.example.com";
+  for (const origin of [...confirmed, failing]) {
+    const p = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+    assert.equal((await catalog.recordVerified(await signListing(p, quote), quote, addr(47), client)).status, "success");
+  }
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const checked: string[] = [];
+  const verifier = new OriginVerifier(clock, async (origin) => {
+    checked.push(origin);
+    if (origin.startsWith("https://new")) await gate;
+    if (origin === failing) throw new Error("temporary outage");
+    return new Set([listingAccount.address.toLowerCase()]);
+  });
+  for (const origin of confirmed) await verifier.check(origin);
+  catalog.requireOriginControl(verifier);
+  const listings = Array.from({ length: OriginVerifier.admissionSlots + 2 }, (_, i) => verifier.check(`https://new${i}.example.com`));
+  await new Promise((resolve) => setImmediate(resolve));
+  checked.length = 0;
+  now += 25 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.deepEqual(checked.sort(), [...confirmed.slice(0, kept - 1), failing].sort(), "the proofs due and a retry are read");
+  release();
+  await Promise.all(listings);
+});
+
+test("a confirmed origin whose refresh failed is retried in turn, not ahead of proofs due for refresh", async () => {
+  let now = Date.now();
+  const clock = () => now;
+  const catalog = new Catalog(undefined, clock);
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  // As many failing origins as the background checks have slots while new listings take theirs.
+  const failing = Array.from({ length: OriginVerifier.concurrency - OriginVerifier.admissionSlots }, (_, i) => `https://down${i}.example.com`);
+  const healthy = "https://healthy.example.com";
+  for (const origin of [...failing, healthy]) {
+    const p = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+    assert.equal((await catalog.recordVerified(await signListing(p, quote), quote, addr(49), client)).status, "success");
+  }
+  let down = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const checked: string[] = [];
+  const verifier = new OriginVerifier(clock, async (origin) => {
+    checked.push(origin);
+    if (origin.startsWith("https://new")) await gate;
+    if (down && failing.includes(origin)) throw new Error("temporary outage");
+    return new Set([listingAccount.address.toLowerCase()]);
+  });
+  for (const origin of failing) await verifier.check(origin);
+  now += 30_000;
+  await verifier.check(healthy);
+  catalog.requireOriginControl(verifier);
+  const listings = Array.from({ length: OriginVerifier.admissionSlots }, (_, i) => verifier.check(`https://new${i}.example.com`));
+  await new Promise((resolve) => setImmediate(resolve));
+  down = true;
+  now += 25 * 60_000 - 30_000;
+  checked.length = 0;
+  await catalog.refreshOriginProofs();
+  assert.deepEqual(checked.sort(), [...failing].sort(), "the failing origins are due first");
+  assert.equal(verifier.confirms(failing[0]!, listingAccount.address), true, "a failed refresh keeps the proof until it expires");
+  checked.length = 0;
+  now += 30_000;
+  await catalog.refreshOriginProofs();
+  assert.ok(checked.includes(healthy), "a proof due for its refresh goes ahead of the failed ones");
+  down = false;
+  now += 30_000;
+  await verifier.check(failing[0]!, true);
+  assert.notEqual(verifier.refreshExpiry(failing[0]!), undefined, "a refresh that succeeds puts the origin back on schedule");
+  release();
+  await Promise.all(listings);
+});
+
+test("an origin check that cannot complete keeps a new listing out", async () => {
+  const quote = req(listingAccount.address);
+  const p = payload("https://api.example.com/outage", bazaar(), quote.payTo) as PaymentPayload;
+  const signed = await signListing(p, quote);
+  const client = { request: async () => "0x" } as never;
+  const reads = [async () => undefined, async () => { throw new Error("timeout"); }];
+  for (const read of reads) {
+    const catalog = new Catalog();
+    catalog.requireOriginControl(new OriginVerifier(Date.now, read));
+    assert.equal((await catalog.recordVerified(signed, quote, addr(47), client)).rejectedReason, "the resource origin must confirm the payment recipient");
+    assert.equal(catalog.list({}).pagination.total, 0);
+  }
+});
+
+test("an origin check gets only what is left of the listing check budget", async () => {
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/slow-origin", bazaar(), quote.payTo) as PaymentPayload, quote);
+  const client = { request: async () => "0x" } as never;
+  let answer!: (recipients: ReadonlySet<string>) => void;
+  const late = new Promise<ReadonlySet<string>>((resolve) => { answer = resolve; });
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(Date.now, () => late));
+  const started = Date.now();
+  // Enough for the signature check on a loaded machine, so the origin check gets what is left of it.
+  const refused = await catalog.recordVerified(signed, quote, addr(48), client, 500);
+  assert.ok(Date.now() - started < 2_000, "the origin check gave up at the deadline");
+  assert.equal(refused.rejectedReason, "the resource origin must confirm the payment recipient");
+  assert.equal(refused.detail, "the origin check did not finish in time");
+  answer(new Set([listingAccount.address.toLowerCase()]));
+  assert.equal((await catalog.recordVerified(signed, quote, addr(48), client, 500)).status, "success", "the late answer still counts");
+});
+
+/**
+ * A listing budget that leaves the signature check its usual time and gives the origin check `ms` from when it
+ * starts, so a loaded machine cannot spend the origin's time on the signature.
+ */
+function originBudget(verifier: OriginVerifier, ms: number) {
+  let started: number | undefined;
+  const check = verifier.check.bind(verifier);
+  verifier.check = (...args: Parameters<OriginVerifier["check"]>) => {
+    started ??= performance.now();
+    return check(...args);
+  };
+  return () => (started === undefined ? LISTING_CHECK_MS : started + ms - performance.now());
+}
+
+test("an origin confirmation that comes with no listing budget left is too late", async () => {
+  const verifier = new OriginVerifier(() => 0, async () => new Set([listingAccount.address.toLowerCase()]));
+  const origin = "https://api.example.com";
+  await verifier.check(origin);
+  const catalog = new Catalog();
+  catalog.requireOriginControl(verifier);
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload(`${origin}/spent`, bazaar(), quote.payTo) as PaymentPayload, quote);
+  const client = { request: async () => "0x" } as never;
+  // The budget runs out as the origin check starts, while its cached answer is ready at once.
+  const late = await catalog.recordVerified(signed, quote, addr(70), client, originBudget(verifier, 0));
+  assert.equal(late.detail, "the origin check did not finish in time");
+  assert.equal(catalog.list({}).pagination.total, 0);
+  assert.equal((await catalog.recordVerified(signed, quote, addr(70), client)).status, "success", "with time left it counts");
+});
+
+test("a catalog under origin control records a sale only through the origin check", () => {
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(undefined, async () => new Set([merchant.toLowerCase()])));
+  const result = catalog.record(payload("https://api.example.com/paid") as never, req());
+  assert.deepEqual([result.status, result.rejectedReason], ["rejected", "the resource origin must confirm the payment recipient"]);
+  assert.equal((catalog as unknown as { entries: Map<string, unknown> }).entries.size, 0, "the sale takes no place");
+});
+
+test("each origin answer is applied to the catalog once, not on every payment a cached answer confirms", async () => {
+  let now = 0;
+  let reads = 0;
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(() => now, async () => {
+    reads++;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return new Set([listingAccount.address.toLowerCase()]);
+  }));
+  let scans = 0;
+  const spied = catalog as unknown as { removeUnconfirmed(origin: string, confirmed: ReadonlySet<string>): void };
+  const scan = spied.removeUnconfirmed.bind(catalog);
+  spied.removeUnconfirmed = (origin, confirmed) => {
+    scans++;
+    scan(origin, confirmed);
+  };
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  const record = async (resource: string) => (await catalog.recordVerified(
+    await signListing(payload(resource, bazaar(), quote.payTo) as PaymentPayload, quote), quote, addr(52), client,
+  )).status;
+  const routes = ["https://api.example.com/a", "https://api.example.com/b"];
+  assert.deepEqual(await Promise.all(routes.map(record)), ["success", "success"]);
+  assert.deepEqual([reads, scans], [1, 1], "payments that wait on one read apply its answer once");
+  assert.equal(await record("https://api.example.com/c"), "success");
+  assert.deepEqual([reads, scans], [1, 1], "a payment that a cached answer confirms scans nothing");
+  now += 26 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.deepEqual([reads, scans], [2, 2], "a refresh applies its answer once");
+});
+
+test("an origin denial that comes after the listing deadline still removes the origin's listings", async () => {
+  let now = 0;
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  const confirm = async (): Promise<ReadonlySet<string>> => new Set([listingAccount.address.toLowerCase()]);
+  let reply = confirm;
+  const catalog = new Catalog();
+  const verifier = new OriginVerifier(() => now, () => reply());
+  catalog.requireOriginControl(verifier);
+  const listed = await signListing(payload("https://api.example.com/listed", bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(listed, quote, addr(50), client)).status, "success");
+
+  // The proof has expired, and the next check answers with a denial only after the settle stopped waiting for it.
+  now += 61 * 60_000;
+  let deny!: () => void;
+  reply = () => new Promise((resolve) => { deny = () => resolve(new Set()); });
+  const another = await signListing(payload("https://api.example.com/another", bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(another, quote, addr(50), client, originBudget(verifier, 50))).detail, "the origin check did not finish in time");
+  deny();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  reply = confirm;
+  now += 31_000;
+  await catalog.refreshOriginProofs();
+  assert.equal(catalog.list({}).pagination.total, 0, "a later confirmation does not bring back what the origin denied");
+});
+
+test("an origin denial removes its waiting routes, whose origins the background checks cover", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-origin-waiting-", { maxEntriesPerPayTo: 1 });
+  let now = 0;
+  const denied = new Set<string>();
+  const checked: string[] = [];
+  const catalog = open(Date.now);
+  catalog.requireOriginControl(new OriginVerifier(() => now, async (origin) => {
+    checked.push(origin);
+    return new Set(denied.has(origin) ? [] : [listingAccount.address.toLowerCase()]);
+  }));
+  const quote = req(listingAccount.address);
+  const client = { request: async () => "0x" } as never;
+  const listed = await signListing(payload("https://listed.example.com/a", bazaar(), quote.payTo) as PaymentPayload, quote);
+  const waiting = await signListing(payload("https://waiting.example.com/b", bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(listed, quote, addr(61), client)).status, "success");
+  assert.equal((await catalog.recordVerified(waiting, quote, addr(62), client)).status, "rejected", "the payTo is full");
+  const waitingRoutes = () => {
+    catalog.flush();
+    return Object.keys(JSON.parse(readFileSync(path, "utf8")).pending ?? {}).length;
+  };
+  assert.equal(waitingRoutes(), 1);
+  checked.length = 0;
+  denied.add("https://waiting.example.com");
+  now += 26 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.deepEqual(checked.sort(), ["https://listed.example.com", "https://waiting.example.com"]);
+  assert.equal(waitingRoutes(), 0, "the origin's denial removes its waiting route");
+  assert.equal(catalog.list({}).pagination.total, 1);
+});
+
+test("the background checks skip listings dropped for age", async () => {
+  let wall = Date.now();
+  let now = 0;
+  const checked: string[] = [];
+  const catalog = new Catalog(undefined, () => wall);
+  catalog.requireOriginControl(new OriginVerifier(() => now, async (origin) => {
+    checked.push(origin);
+    return new Set([listingAccount.address.toLowerCase()]);
+  }));
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://old.example.com/a", bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(signed, quote, addr(64), { request: async () => "0x" } as never)).status, "success");
+  wall += CATALOG_LIMITS.maxAgeMs + 1;
+  now += 26 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.deepEqual(checked, ["https://old.example.com"], "only the admission check");
+});
+
+test("a failing origin is read again every 30 seconds, not at every background check", async () => {
+  let now = 0;
+  let failing = false;
+  const reads: number[] = [];
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(() => now, async () => {
+    reads.push(now);
+    if (failing) throw new Error("timeout");
+    return new Set([listingAccount.address.toLowerCase()]);
+  }));
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/flaky", bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(signed, quote, addr(63), { request: async () => "0x" } as never)).status, "success");
+  failing = true;
+  const refresh = 25 * 60_000;
+  for (now = refresh; now <= refresh + 70_000; now += 1_000) await catalog.refreshOriginProofs();
+  assert.deepEqual(reads, [0, refresh, refresh + 30_000, refresh + 60_000]);
+  assert.equal(catalog.list({}).pagination.total, 1, "the proof has not expired");
+});
+
+test("a failed read for another recipient holds off the next read as a failed refresh does", async () => {
+  const origin = "https://api.example.com";
+  const refresh = 25 * 60_000;
+  // The read for another recipient fails after a failed refresh, just before the refresh, or long before it.
+  const cases: [number, number[]][] = [
+    [refresh + 30_000, [refresh, refresh + 30_000, refresh + 60_000]],
+    [refresh - 10_000, [refresh - 10_000, refresh + 20_000, refresh + 50_000]],
+    [10 * 60_000, [10 * 60_000, refresh, refresh + 30_000, refresh + 60_000]],
+  ];
+  for (const [failedAt, expected] of cases) {
+    let now = 0;
+    let failing = false;
+    const reads: number[] = [];
+    const verifier = new OriginVerifier(() => now, async () => {
+      reads.push(now);
+      if (failing) throw new Error("timeout");
+      return new Set([listingAccount.address.toLowerCase()]);
+    });
+    const catalog = new Catalog();
+    catalog.requireOriginControl(verifier);
+    const quote = req(listingAccount.address);
+    const signed = await signListing(payload(`${origin}/flaky`, bazaar(), quote.payTo) as PaymentPayload, quote);
+    assert.equal((await catalog.recordVerified(signed, quote, addr(64), { request: async () => "0x" } as never)).status, "success");
+    reads.length = 0;
+    failing = true;
+    for (now = 9 * 60_000; now <= refresh + 61_000; now += 1_000) {
+      if (now === failedAt) assert.equal(await verifier.check(origin, false, addr(65)), undefined);
+      await catalog.refreshOriginProofs();
+    }
+    assert.deepEqual(reads, expected, `failed at ${failedAt}`);
+    assert.equal(catalog.list({}).pagination.total, 1, "the proof has not expired");
+  }
+});
+
+test("a confirmation that expires while its host waits out a failure is not read before the retry", async () => {
+  const origin = "https://api.example.com";
+  const expiry = 60 * 60_000;
+  // The failure a second before expiry: a background refresh, or a read for another recipient.
+  for (const refresh of [true, false]) {
+    let now = 0;
+    let failing = false;
+    const reads: number[] = [];
+    const verifier = new OriginVerifier(() => now, async () => {
+      reads.push(now);
+      if (failing) throw new Error("timeout");
+      return new Set([listingAccount.address.toLowerCase()]);
+    });
+    const catalog = new Catalog();
+    catalog.requireOriginControl(verifier);
+    const quote = req(listingAccount.address);
+    const signed = await signListing(payload(`${origin}/expiring`, bazaar(), quote.payTo) as PaymentPayload, quote);
+    const client = { request: async () => "0x" } as never;
+    assert.equal((await catalog.recordVerified(signed, quote, addr(68), client)).status, "success");
+    failing = true;
+    now = expiry - 1_000;
+    assert.equal(await verifier.check(origin, refresh, refresh ? undefined : addr(69)), undefined);
+    now = expiry;
+    const refused = await catalog.recordVerified(signed, quote, addr(70), client);
+    assert.match(refused.detail ?? "", /could not be checked/, "the expired answer is not used");
+    for (; now < expiry + 29_000; now += 1_000) assert.equal(await verifier.check(origin, false, quote.payTo), undefined);
+    assert.deepEqual(reads, [0, expiry - 1_000], `no read before the retry (refresh: ${refresh})`);
+    await verifier.check(origin, false, quote.payTo);
+    assert.deepEqual(reads, [0, expiry - 1_000, expiry + 29_000], "the retry is due");
+  }
+});
+
+test("a new listing waits up to three seconds behind at most eight others, and a refresh never waits", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const reads: string[] = [];
+  const verifier = new OriginVerifier(() => 0, async (origin) => {
+    reads.push(origin);
+    await gate;
+    return new Set([merchant.toLowerCase()]);
+  });
+  const origin = (i: number) => `https://o${i}.example.com`;
+  // A check's answer so far: the timers below are mocked, so a promise still waiting is reported, not awaited.
+  const answered = (check: Promise<unknown>) => Promise.race([check, new Promise((resolve) => setImmediate(resolve, "waiting"))]);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const busy = Array.from({ length: OriginVerifier.concurrency }, (_, i) => verifier.check(origin(i), i >= OriginVerifier.admissionSlots));
+  assert.equal(await answered(verifier.check(origin(300), true)), undefined, "a refresh does not queue");
+  const queued = Array.from({ length: OriginVerifier.admissionSlots }, (_, i) => verifier.check(origin(100 + i)));
+  assert.equal(await answered(verifier.check(origin(200))), undefined, "the queue holds eight");
+  t.mock.timers.tick(2_999);
+  assert.equal(await answered(queued[0]!), "waiting");
+  t.mock.timers.tick(1);
+  assert.deepEqual(await Promise.all(queued.map(answered)), queued.map(() => undefined), "a queued check gives up after three seconds");
+  release();
+  await Promise.all(busy);
+  assert.equal(reads.length, OriginVerifier.concurrency, "nothing that waited was read");
+});
+
+test("new listings leave half the check slots to the background checks however many wait", async () => {
+  let open = false;
+  const started: string[] = [];
+  const gates: (() => void)[] = [];
+  const verifier = new OriginVerifier(() => 0, (origin) => {
+    started.push(origin);
+    const answer = new Set([merchant.toLowerCase()]);
+    return open ? Promise.resolve(answer) : new Promise((resolve) => gates.push(() => resolve(answer)));
+  });
+  const origin = (i: number) => `https://n${i}.example.com`;
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  const admissions = Array.from({ length: OriginVerifier.concurrency + 2 }, (_, i) => verifier.check(origin(i)));
+  await settled();
+  const kept = OriginVerifier.concurrency - OriginVerifier.admissionSlots;
+  assert.deepEqual(started, Array.from({ length: OriginVerifier.admissionSlots }, (_, i) => origin(i)));
+  assert.equal(verifier.refreshSlots, kept);
+  gates[0]!();
+  await admissions[0];
+  await settled();
+  assert.equal(started.at(-1), origin(OriginVerifier.admissionSlots), "a waiting listing takes the slot that freed");
+  assert.equal(verifier.refreshSlots, kept, "but not one kept for background checks");
+  const refresh = verifier.check("https://kept.example.com", true);
+  await settled();
+  assert.equal(started.at(-1), "https://kept.example.com");
+  open = true;
+  for (const answer of gates) answer();
+  await Promise.all([...admissions, refresh]);
+});
+
+test("the origin cache keeps the newest 4,096 confirmations and 128 failures", async () => {
+  let confirm = true;
+  let reads = 0;
+  const verifier = new OriginVerifier(() => 0, async () => {
+    reads++;
+    return confirm ? new Set([merchant.toLowerCase()]) : undefined;
+  });
+  for (let i = 0; i <= 4_096; i++) await verifier.check(`https://o${i}.example.com`);
+  assert.equal(verifier.confirms("https://o0.example.com", merchant), false, "the oldest confirmation went");
+  assert.equal(verifier.confirms("https://o1.example.com", merchant), true);
+  confirm = false;
+  for (let i = 0; i <= 128; i++) await verifier.check(`https://f${i}.example.com`);
+  reads = 0;
+  await verifier.check("https://f1.example.com");
+  assert.equal(reads, 0, "a recent failure is answered from the cache");
+  await verifier.check("https://f0.example.com");
+  assert.equal(reads, 1, "the oldest failure went");
+});
+
+test("a confirmed origin is read again for a recipient its cached answer does not list", async () => {
+  let now = 0;
+  let listed = [merchant];
+  let failing = false;
+  const reads: number[] = [];
+  const verifier = new OriginVerifier(() => now, async () => {
+    reads.push(now);
+    if (failing) throw new Error("timeout");
+    return new Set(listed.map((address) => address.toLowerCase()));
+  });
+  const origin = "https://shared.example.com";
+  assert.deepEqual([...(await verifier.check(origin))!], [merchant.toLowerCase()]);
+  const catalog = new Catalog();
+  catalog.requireOriginControl(verifier);
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload(`${origin}/second`, bazaar(), quote.payTo) as PaymentPayload, quote);
+  const client = { request: async () => "0x" } as never;
+  listed = [merchant, listingAccount.address];
+  now += 10_000;
+  assert.equal((await catalog.recordVerified(signed, quote, addr(52), client)).status, "rejected", "an answer under 30 seconds old stands");
+  now += 20_000;
+  assert.equal((await catalog.recordVerified(signed, quote, addr(52), client)).status, "success", "the origin has added the recipient");
+  now += 1_000;
+  assert.equal((await catalog.recordVerified(signed, quote, addr(53), client)).status, "success");
+  assert.deepEqual(reads, [0, 30_000], "a listed recipient is confirmed from the cache");
+  assert.equal(catalog.list({}).pagination.total, 1);
+  failing = true;
+  now += 30_000;
+  assert.equal(await verifier.check(origin, false, addr(54)), undefined);
+  assert.equal(catalog.list({}).pagination.total, 1, "a failed read keeps the cached answer");
+  now += 1_000;
+  await verifier.check(origin, false, addr(54));
+  assert.equal(reads.length, 3, "and counts as a read");
+});
+
+test("a read for another recipient cannot revoke what the origin confirmed", async () => {
+  let now = 0;
+  let document: ReadonlySet<string> = new Set([listingAccount.address.toLowerCase()]);
+  const reads: number[] = [];
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(() => now, async () => {
+    reads.push(now);
+    return document;
+  }));
+  const origin = "https://shared.example.com";
+  const quote = req(listingAccount.address);
+  const listed = await signListing(payload(`${origin}/merchant`, bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(listed, quote, addr(65), { request: async () => "0x" } as never)).status, "success");
+  // The host answers 404 during a deploy, and someone pays for a listing on it with another recipient.
+  document = new Set();
+  now += 31_000;
+  const strangerQuote = req(merchant);
+  const stranger = await signListing(payload(`${origin}/stranger`, bazaar(), merchant) as PaymentPayload, strangerQuote, merchant);
+  const refused = await catalog.recordVerified(stranger, strangerQuote, addr(66), contractAccount(() => "0x1626ba7e"));
+  assert.equal(refused.rejectedReason, "the resource origin must confirm the payment recipient");
+  assert.deepEqual(reads, [0, 31_000], "the host was read again");
+  assert.equal(catalog.list({}).pagination.total, 1, "the merchant's listing waits for the scheduled refresh");
+  now = 62_000;
+  await catalog.refreshOriginProofs();
+  now = 25 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.deepEqual(reads, [0, 31_000, 25 * 60_000], "which comes when it was due");
+  assert.equal(catalog.list({}).pagination.total, 0, "and applies a denial that lasts");
+});
+
+test("a read for one more recipient adds what the origin lists and removes nothing", async () => {
+  let now = 0;
+  let document: ReadonlySet<string> = new Set([listingAccount.address.toLowerCase()]);
+  const reads: number[] = [];
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(() => now, async () => {
+    reads.push(now);
+    return document;
+  }));
+  const origin = "https://shared.example.com";
+  const quote = req(listingAccount.address);
+  const listed = await signListing(payload(`${origin}/merchant`, bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(listed, quote, addr(67), { request: async () => "0x" } as never)).status, "success");
+  // The host lists a second merchant and, for now, not the first one.
+  document = new Set([merchant.toLowerCase()]);
+  now += 31_000;
+  const secondQuote = req(merchant);
+  const second = await signListing(payload(`${origin}/second`, bazaar(), merchant) as PaymentPayload, secondQuote, merchant);
+  assert.equal((await catalog.recordVerified(second, secondQuote, addr(68), contractAccount(() => "0x1626ba7e"))).status, "success");
+  assert.equal(catalog.list({}).pagination.total, 2, "the first merchant's listing waits for the scheduled refresh");
+  now = 25 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.deepEqual(reads, [0, 31_000, 25 * 60_000], "which comes when it was due");
+  assert.deepEqual(catalog.list({}).items.map((item) => item.accepts[0]!.payTo), [merchant], "and applies the denial");
+});
+
+test("checks that wait on one read for a new recipient get every recipient it adds", async () => {
+  let now = 0;
+  let listed = [merchant];
+  let gate: Promise<void> = Promise.resolve();
+  let reads = 0;
+  const verifier = new OriginVerifier(() => now, async () => {
+    reads += 1;
+    await gate;
+    return new Set(listed.map((address) => address.toLowerCase()));
+  });
+  const origin = "https://shared.example.com";
+  await verifier.check(origin);
+  listed = [merchant, listingAccount.address];
+  now += 31_000;
+  let release!: () => void;
+  gate = new Promise((resolve) => { release = resolve; });
+  const first = verifier.check(origin, false, addr(69));
+  const second = verifier.check(origin, false, listingAccount.address);
+  release();
+  assert.equal((await first)?.has(addr(69).toLowerCase()), false);
+  assert.equal((await second)?.has(listingAccount.address.toLowerCase()), true, "the origin lists the second recipient");
+  assert.equal(reads, 2, "both checks waited on one read");
+  assert.equal(verifier.confirms(origin, listingAccount.address), true);
+  assert.equal(verifier.confirms(origin, merchant), true);
+});
+
+test("the last free places go to the recipients checks wait for, whether they joined a read or a queued check", async () => {
+  let now = 0;
+  const documents = new Map<string, string[]>();
+  let gate: Promise<void> = Promise.resolve();
+  const verifier = new OriginVerifier(() => now, async (origin) => {
+    await gate;
+    return new Set(documents.get(origin) ?? []);
+  });
+  // Each origin's cached answer gets to 255 recipients, one place short of full.
+  const nearlyFull = async (origin: string, base: number) => {
+    documents.set(origin, Array.from({ length: 128 }, (_, i) => addr(base + i)));
+    await verifier.check(origin);
+    documents.set(origin, Array.from({ length: 127 }, (_, i) => addr(base + 500 + i)));
+    now += 31_000;
+    assert.equal((await verifier.check(origin, false, addr(base + 500)))?.size, 255);
+  };
+  const joined = "https://joined.example.com";
+  const queued = "https://queued.example.com";
+  await nearlyFull(joined, 10_000);
+  await nearlyFull(queued, 20_000);
+  let release!: () => void;
+  // The host lists, first, a recipient no check waits for.
+  documents.set(joined, [addr(11_002), addr(11_001)]);
+  now += 31_000;
+  gate = new Promise((resolve) => { release = resolve; });
+  const first = verifier.check(joined, false, addr(11_000));
+  const second = verifier.check(joined, false, addr(11_001));
+  release();
+  assert.equal((await first)?.has(addr(11_000)), false);
+  assert.equal((await second)?.has(addr(11_001)), true, "a check that joined the read gets the last place");
+  assert.equal(verifier.confirms(joined, addr(11_002)), false);
+  documents.set(queued, [addr(21_002), addr(21_001)]);
+  now += 31_000;
+  gate = new Promise((resolve) => { release = resolve; });
+  const busy = Array.from({ length: OriginVerifier.admissionSlots }, (_, i) => verifier.check(`https://busy${i}.example.com`));
+  const waited = verifier.check(queued, false, addr(21_000));
+  const alsoWaited = verifier.check(queued, false, addr(21_001));
+  release();
+  await Promise.all(busy);
+  assert.equal((await waited)?.has(addr(21_000)), false);
+  assert.equal((await alsoWaited)?.has(addr(21_001)), true, "so does a check that joined one waiting for a slot");
+  assert.equal(verifier.confirms(queued, addr(21_002)), false);
+});
+
+test("a read for one more recipient whose confirmation left the cache meanwhile is applied as a first read", async () => {
+  let now = 0;
+  let listed = [merchant];
+  let gate: Promise<void> = Promise.resolve();
+  const origin = "https://shared.example.com";
+  const verifier = new OriginVerifier(() => now, async (read) => {
+    if (read === origin) await gate;
+    return new Set(listed.map((address) => address.toLowerCase()));
+  });
+  await verifier.check(origin);
+  listed = [merchant, listingAccount.address];
+  now += 31_000;
+  let release!: () => void;
+  gate = new Promise((resolve) => { release = resolve; });
+  const reread = verifier.check(origin, false, listingAccount.address);
+  for (let i = 0; i < 4_096; i++) await verifier.check(`https://other${i}.example.com`);
+  assert.equal(verifier.confirms(origin, merchant), false, "newer confirmations pushed the origin out of the cache");
+  release();
+  assert.equal((await reread)?.has(listingAccount.address.toLowerCase()), true);
+  assert.equal(verifier.confirms(origin, listingAccount.address), true, "what the check confirmed is cached");
+  assert.equal(verifier.confirms(origin, merchant), true);
+});
+
+test("rereads add up to 128 recipients to a full cached answer before the refresh, each read's own first", async () => {
+  let now = 0;
+  let listed = Array.from({ length: 128 }, (_, i) => addr(1_000 + i));
+  const verifier = new OriginVerifier(() => now, async () => new Set(listed));
+  const origin = "https://shared.example.com";
+  const reread = async (payTo: string, recipients: string[]) => {
+    listed = recipients;
+    now += 31_000;
+    return (await verifier.check(origin, false, payTo))!;
+  };
+  await verifier.check(origin);
+  // The host replaces one of its 128 recipients.
+  assert.equal((await reread(addr(2_000), [...listed.slice(1), addr(2_000)])).has(addr(2_000)), true, "a full answer takes a new one");
+  assert.equal((await reread(addr(3_000), Array.from({ length: 124 }, (_, i) => addr(3_000 + i)))).size, 253);
+  const cachedFirst = await reread(addr(4_002), [addr(1_001), addr(1_002), addr(1_003), addr(4_001)]);
+  assert.equal(cachedFirst.size, 254, "recipients already cached take no room");
+  const last = await reread(addr(4_000), [addr(4_003), addr(4_004), addr(4_000)]);
+  assert.deepEqual([last.size, last.has(addr(4_000)), last.has(addr(4_003))], [256, true, true], "the read's own recipient goes first");
+  assert.equal((await reread(addr(5_000), [addr(5_000)])).has(addr(5_000)), false, "the next one waits for the refresh");
+  assert.equal(verifier.confirms(origin, addr(1_000)), true);
+});
+
+test("a check that waited for a slot reads the origin again for its recipient", async () => {
+  let now = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const shared = "https://shared.example.com";
+  let listed = [merchant];
+  const reads: string[] = [];
+  const verifier = new OriginVerifier(() => now, async (origin) => {
+    reads.push(origin);
+    if (origin !== shared) await gate;
+    return new Set(listed.map((address) => address.toLowerCase()));
+  });
+  await verifier.check(shared);
+  listed = [merchant, listingAccount.address];
+  now += 31_000;
+  const busy = Array.from({ length: OriginVerifier.admissionSlots }, (_, i) => verifier.check(`https://busy${i}.example.com`));
+  const queued = verifier.check(shared, false, listingAccount.address);
+  release();
+  await Promise.all(busy);
+  assert.equal((await queued)?.has(listingAccount.address.toLowerCase()), true, "the host has added the recipient");
+  assert.deepEqual(reads.filter((origin) => origin === shared), [shared, shared]);
+});
+
+test("createFacilitatorApp checks resource origins itself", async () => {
+  const rpc = await fakeBundler("0x");
+  const made = createFacilitatorApp({ discovery: true, config: { ...MAINNET, rpcUrl: rpc.url }, log: () => {} });
+  made.eoaScheme.settle = async () => ({ success: true, payer: addr(7), transaction: "0x01", network: "eip155:24101", amount: "1" }) as never;
+  const { base, close } = await serve(made.app);
+  try {
+    // An origin with a port is refused without a request, so this needs no network.
+    const quote = req(listingAccount.address);
+    const signed = await signListing(payload("https://api.example.com:8443/weather", bazaar(), quote.payTo) as PaymentPayload, quote);
+    const r = await fetch(`${base}/settle`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ paymentPayload: signed, paymentRequirements: quote }) });
+    const ext = JSON.parse(Buffer.from(r.headers.get("extension-responses") ?? "", "base64").toString()) as { bazaar: { status: string; rejectedReason?: string } };
+    assert.deepEqual(ext.bazaar, { status: "rejected", rejectedReason: "the resource origin must confirm the payment recipient" });
+  } finally {
+    made.close();
+    await close();
+    rpc.close();
+  }
+});
+
+test("createFacilitatorApp refreshes origin proofs without discovery requests until it is closed", async () => {
+  let now = 0;
+  let reads = 0;
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(() => now, async () => {
+    reads++;
+    return new Set([listingAccount.address.toLowerCase()]);
+  }));
+  const quote = req(listingAccount.address);
+  const signed = await signListing(payload("https://api.example.com/idle", bazaar(), quote.payTo) as PaymentPayload, quote);
+  assert.equal((await catalog.recordVerified(signed, quote, addr(49), { request: async () => "0x" } as never)).status, "success");
+  const made = createFacilitatorApp({ discovery: true, catalog, log: () => {} });
+  try {
+    now += 26 * 60_000;
+    for (const until = Date.now() + 3_000; reads < 2 && Date.now() < until;) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(reads, 2, "an idle app refreshes a proof before it expires");
+  } finally {
+    made.close();
+  }
+  now += 26 * 60_000;
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(reads, 2, "a closed app checks nothing more");
+});
+
+test("a settled listing queues its verification when every origin slot is busy", async () => {
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => { finish = resolve; });
+  const target = "https://api.example.com";
+  const started: string[] = [];
+  const verifier = new OriginVerifier(Date.now, async (origin) => {
+    started.push(origin);
+    if (origin !== target) await gate;
+    return new Set([listingAccount.address.toLowerCase()]);
+  });
+  const background = Array.from({ length: OriginVerifier.concurrency }, (_, i) =>
+    verifier.check(`https://busy${i}.example.com`, true),
+  );
+  const catalog = new Catalog();
+  catalog.requireOriginControl(verifier);
+  const quote = req(listingAccount.address);
+  const p = payload(`${target}/paid`, bazaar(), quote.payTo) as PaymentPayload;
+  const signed = await signListing(p, quote);
+  const client = { request: async () => "0x" } as never;
+  const admission = catalog.recordVerified(signed, quote, addr(45), client);
+  // Wait until the admission reaches the verifier, so it finds every slot taken.
+  const queued = () => (verifier as unknown as { queued: Map<string, unknown> }).queued.has(target);
+  for (const until = Date.now() + 2_000; !queued() && Date.now() < until;) await new Promise<void>((resolve) => setTimeout(resolve, 1));
+  assert.ok(queued(), "the admission waits for a slot");
+  assert.equal(started.length, OriginVerifier.concurrency);
+  assert.ok(!started.includes(target));
+  finish();
+  await Promise.all(background);
+  assert.equal((await admission).status, "success");
+  assert.equal(catalog.list({}).items[0]?.resource, `${target}/paid`);
 });
 
 test("the Express 402 flow signs enriched Bazaar templates for both payment schemes", async () => {
