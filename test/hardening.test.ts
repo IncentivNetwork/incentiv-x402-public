@@ -2437,6 +2437,27 @@ test("a refused entry and its competing version scores survive restarts", (t) =>
   assert.deepEqual(outcomes, ["rejected", "rejected", "rejected", "success"]);
 });
 
+test("a refused self-payment leaves a waiting route's saved versions and last payment alone", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-waiting-self-payment-", { maxEntriesPerPayTo: 1 });
+  let now = Date.parse("2026-11-20T00:00:00Z");
+  const catalog = open(() => now);
+  const url = "https://api.example.com/waiting";
+  catalog.record(payload("https://api.example.com/incumbent") as never, { ...req(), amount: "10" }, undefined, addr(1));
+  assert.equal(catalog.record(payload(url) as never, req(), undefined, addr(2)).rejectedReason, "no room for this payTo");
+  catalog.flush();
+  const before = JSON.parse(readFileSync(path, "utf8")).pending;
+  assert.equal(before[0].lastPaid, now);
+  assert.equal(before[0].versions.length, 1);
+
+  now += 1_000;
+  const otherVersion = bazaar();
+  otherVersion.info.output = { type: "json", example: { other: true } };
+  assert.equal(catalog.record(payload(url, otherVersion) as never, req(), undefined, merchant).rejectedReason,
+    "another version of this listing has more recent payments");
+  catalog.flush();
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).pending, before);
+});
+
 test("catalog restart preserves totals larger than one payment", (t) => {
   const { open } = catalogOnDisk(t, "x402-large-totals-", { maxEntriesPerPayTo: 1 });
   const clock = () => Date.parse("2026-11-20T00:00:00Z");

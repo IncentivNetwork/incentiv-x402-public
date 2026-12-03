@@ -675,7 +675,7 @@ export class Catalog {
       const earnedSoFar = waiting.versions.find((v) => v.fingerprint === fp);
       const mine = (earnedSoFar ? this.decayed(earnedSoFar, t) : 0) + Number(amount);
       if (waiting.versions.some((v) => v.fingerprint !== fp && this.decayed(v, t) > mine)) {
-        this.remember(key, waiting, payTo, payers, paid, t, entry, fp, Number(amount));
+        if (who) this.remember(key, waiting, payTo, payers, paid, t, entry, fp, Number(amount));
         return rejected("another version of this listing has more recent payments");
       }
     }
