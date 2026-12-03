@@ -79,7 +79,7 @@
     "@x402/fetch": "2.32.0",
     "express": "^5.1.0",
     "tldts": "7.6.3",
-    "viem": "2.58.4"
+    "viem": "2.58.8"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
