@@ -3,6 +3,7 @@ import { Resolver } from "node:dns/promises";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request, type RequestOptions } from "node:https";
 import { isIP, type TcpSocketConnectOpts } from "node:net";
+import { getDomain } from "tldts";
 import { NETWORK } from "../constants.js";
 import { USER_AGENT } from "../userop.js";
 import { isSafePublicHttpsUrl } from "./public-url.js";
@@ -33,6 +34,28 @@ const EIP155 = /^eip155:[1-9][0-9]{0,31}$/;
 
 export function originOf(resource: string) {
   return new URL(resource).origin;
+}
+
+/**
+ * The domain a resource's listing quota is counted under: the registrable domain of its host under the ICANN
+ * section of the Public Suffix List. Names below a registered domain cost its owner nothing, so they share its
+ * quota: subdomains, and the sites of a hosting service such as `github.io` or `pages.dev`, which hands them out
+ * for free. Labels the list's own hostname rules refuse, such as one starting with a hyphen, still pass the URL
+ * parser, DNS and a wildcard certificate, so they are not checked here. A host that is itself a public suffix
+ * counts alone. An IPv4 address counts alone, and an IPv6 address with the rest of its /48.
+ */
+export function domainOf(resource: string) {
+  const host = new URL(resource).hostname.replace(/\.+$/, "");
+  if (host.startsWith("[")) {
+    // The URL parser writes IPv6 as hex groups with at most one "::".
+    const [head = "", tail] = host.slice(1, -1).split("::");
+    const left = head ? head.split(":") : [];
+    const right = tail ? tail.split(":") : [];
+    const groups = [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right];
+    return `${groups.slice(0, 3).join(":")}::/48`;
+  }
+  if (isIP(host)) return host;
+  return getDomain(host, { allowPrivateDomains: false, validateHostname: false }) ?? host;
 }
 
 function publicAddress({ address, family }: LookupAddress) {

@@ -17,7 +17,7 @@ import { paymentMiddleware } from "@x402/express";
 import { spawn } from "node:child_process";
 import express from "express";
 import { createFacilitatorApp, rateKey } from "../src/facilitator/app.js";
-import { OriginVerifier, originOf, parseOriginDocument, readOrigin, resolveOriginEndpoint } from "../src/facilitator/origin-verifier.js";
+import { OriginVerifier, domainOf, originOf, parseOriginDocument, readOrigin, resolveOriginEndpoint } from "../src/facilitator/origin-verifier.js";
 import { Catalog, CATALOG_LIMITS, QueryTooLongError, createMerchantListingExtension } from "../src/facilitator/catalog.js";
 import { ERC1271_GAS, LISTING_CHECK_MS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_SIGN_MS, listingDigest, listingTypedData } from "../src/facilitator/merchant-listing.js";
 import { CLAIM_TTL_MS, FileStore, MemoryStore, NONCE_USED_GRACE_MS, RESULT_TTL_MS } from "../src/facilitator/store.js";
@@ -2248,7 +2248,8 @@ test("a route admitted after waiting for room keeps what its version was paid wh
   // A real route paid 1 unit at a time: refused until it has been paid more than the weakest listing.
   const url = "https://api.merchant.example/weather";
   let i = 0;
-  while (c.record(payload(url) as never, req(), undefined, addr(1000 + i)).status === "rejected") i++;
+  // Bounded, so a regression in the payTo rule fails here instead of hanging the run.
+  while (i <= 10 && c.record(payload(url) as never, req(), undefined, addr(1000 + i)).status === "rejected") i++;
   assert.equal(i, 10, "admitted on its 11th payment");
   // Another version of it, paid 5 units once, does not outscore the 11 its version was paid.
   const other = bazaar();
@@ -2403,7 +2404,8 @@ const catalogOnDisk = (t: TestContext, prefix: string, limits: Partial<typeof CA
   // flush() clears the timer before it writes, so a write that fails still leaves no save falling due, and a
   // file system that refuses it must not fail the test or keep the directory.
   t.after(() => { for (const c of opened) { try { c.flush(); } catch { /* the timer is already cleared */ } } });
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // On Windows a background write or a scanner can hold a file a moment after the test ends, so removal retries.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   return { path, open: (clock: () => number) => { const c = new Catalog(path, clock); opened.push(c); return c; } };
 };
 
@@ -2571,6 +2573,7 @@ test("reopening the catalog saves each field it corrects on served, competing an
     ["waiting lastPaid", (saved) => saved.pending[0]!, "lastPaid", ahead, now],
     ["waiting payments by one payer", (saved) => saved.pending[0]!.payers, addr(23), capped + 5, capped],
     ["waiting total", (saved) => saved.pending[0]!, "paid", "-1", "0"],
+    ["waiting host confirmation", (saved) => saved.pending[0]!, "confirmed", "yes", undefined],
   ];
   for (const [name, holder, field, later, clamped] of cases) {
     const saved = JSON.parse(clean) as Saved;
@@ -3024,6 +3027,26 @@ test("a facilitator with discovery on drops listings and waiting routes saved be
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { merchantVerified: true });
 });
 
+test("a signed payment does not add to what its route earned before merchant signatures", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-unsigned-route-credit-", { maxEntriesPerPayTo: 1 });
+  const catalog = open(Date.now);
+  const route = "https://api.example.com/listed";
+  assert.equal(catalog.record(payload(route) as never, { ...req(), amount: "10" }, undefined, addr(1)).status, "success");
+  const held = heldContractAccount();
+  const quote = { ...req(), amount: "5" };
+  const p = payload(route, bazaar(), quote.payTo) as PaymentPayload;
+  const paying = catalog.recordVerified(await signListing(p, quote, merchant), quote, addr(3), held.client);
+  await held.reached;
+  // An unsigned sale paid more replaces the route while the signed payment is checked. The first signed payment
+  // clears the unsigned entries, so the route starts again from this payment alone.
+  assert.equal(catalog.record(payload("https://api.example.com/other") as never, { ...req(), amount: "100" }, undefined, addr(2)).status, "success");
+  held.release();
+  assert.equal((await paying).status, "success");
+  catalog.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as Record<string, { paid?: string }>;
+  assert.deepEqual(Object.values(saved).map((row) => row.paid).filter((paid) => paid !== undefined), ["5"]);
+});
+
 const erc1271 = viem.parseAbi(["function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)"]);
 /** A chain client for a payTo that is a contract: its ERC-1271 answer comes from `answer`. */
 function contractAccount(answer: (digest: Hex, signature: Hex, gas: bigint | undefined) => string) {
@@ -3037,6 +3060,20 @@ function contractAccount(answer: (digest: Hex, signature: Hex, gas: bigint | und
       return viem.encodeFunctionResult({ abi: erc1271, functionName: "isValidSignature", result });
     },
   } as never;
+}
+
+/**
+ * A contract account's chain client, answering `answer` to ERC-1271, whose calls wait for `release`; `reached` resolves
+ * once a check is waiting.
+ */
+function heldContractAccount(answer = "0x1626ba7e") {
+  let release!: () => void;
+  let reach!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const reached = new Promise<void>((resolve) => { reach = resolve; });
+  const account = contractAccount(() => answer) as unknown as { request: (args: unknown) => Promise<unknown> };
+  const client = { request: async (args: unknown) => { reach(); await gate; return account.request(args); } } as never;
+  return { client, reached, release };
 }
 
 test("contract merchant signatures require the ERC-1271 magic value", async (t) => {
@@ -3069,7 +3106,7 @@ test("contract merchant signatures require the ERC-1271 magic value", async (t) 
 
 test("origin proof is required for admission, rechecked and removed on revocation", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "x402-origin-proof-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const path = join(dir, "catalog.json");
   let now = Date.now();
   let recipient = listingAccount.address.toLowerCase();
@@ -3207,6 +3244,1080 @@ test("origin verification uses one public HTTPS endpoint and requires an Incenti
     [merchant],
     null,
   ]) assert.equal(parseOriginDocument(JSON.stringify(malformed)), undefined, JSON.stringify(malformed)?.slice(0, 80));
+});
+
+test("listing quotas count a host under its registrable domain", () => {
+  const domains = (...urls: string[]) => urls.map(domainOf);
+  assert.deepEqual(domains("https://s1.attacker.example/a", "https://S2.Attacker.example./b"), ["attacker.example", "attacker.example"]);
+  assert.deepEqual(domains("https://api.example.com/a", "https://shop.example.co.uk/a"), ["example.com", "example.co.uk"]);
+  // Labels that the list's hostname rules refuse but the URL parser, DNS and a wildcard certificate accept.
+  assert.deepEqual(domains("https://-1.attacker.example/a", "https://x-.attacker.example/a", "https://a$b.attacker.example/a", "https://a~b.attacker.example/a"), Array(4).fill("attacker.example"));
+  // A free hosting service's sites share its quota; a public suffix itself counts alone.
+  assert.deepEqual(domains("https://alice.github.io/a", "https://bob.github.io/a", "https://site-a.pages.dev/a", "https://p1.vercel.app/a"), ["github.io", "github.io", "pages.dev", "vercel.app"]);
+  assert.deepEqual(domains("https://co.uk/a", "https://co.uk./b"), ["co.uk", "co.uk"]);
+  assert.deepEqual(domains("https://203.0.113.5/a", "https://203.0.113.6/a"), ["203.0.113.5", "203.0.113.6"]);
+  assert.deepEqual(
+    domains("https://[2001:db8:1:2::1]/a", "https://[2001:db8:1:ffff:1:2:3:4]/a", "https://[2001:db8:2::1]/a", "https://[2001:db8::1]/a"),
+    ["2001:db8:1::/48", "2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:0::/48"],
+  );
+});
+
+test("domain quotas span hosts and recipients and catalog slots are never ranked by payer count", async (t) => {
+  const original = { total: CATALOG_LIMITS.maxEntries, domain: CATALOG_LIMITS.maxEntriesPerDomain, recipient: CATALOG_LIMITS.maxEntriesPerPayTo };
+  CATALOG_LIMITS.maxEntries = 3;
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  t.after(() => {
+    CATALOG_LIMITS.maxEntries = original.total;
+    CATALOG_LIMITS.maxEntriesPerDomain = original.domain;
+    CATALOG_LIMITS.maxEntriesPerPayTo = original.recipient;
+  });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const clock = () => Date.now();
+  const catalog = new Catalog(undefined, clock);
+  const recipients = new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase()]);
+  catalog.requireOriginControl(new OriginVerifier(clock, async () => recipients));
+  const client = contractAccount(() => "0x1626ba7e");
+  const record = async (url: string, payTo: viem.Address, payer: string = payTo, amount = "1") => {
+    const quote = { ...req(payTo), amount };
+    const p = payload(url, bazaar(), payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, payTo), quote, payer, client);
+  };
+
+  const first = "https://api.example.com/first";
+  const second = "https://api.example.com/second";
+  const third = "https://another.example.org/third";
+  assert.equal((await record(first, listingAccount.address)).status, "success");
+  t.mock.timers.tick(1);
+  assert.equal((await record(second, merchant)).status, "success");
+  // A hostname ending in a dot cannot take a quota of its own: its origin can never be checked, so it is refused first.
+  assert.equal((await record("https://api.example.com./overflow", merchant)).rejectedReason, "the resource origin must confirm the payment recipient");
+  assert.equal((await record("https://shop.example.com/overflow", merchant)).rejectedReason, "no room for this domain");
+  assert.equal((await record(third, merchant)).status, "success");
+
+  const newcomer = "https://new.example.net/newcomer";
+  for (let i = 1; i <= 4; i++) {
+    assert.equal((await record(newcomer, listingAccount.address, addr(i))).rejectedReason, "no room in the catalog");
+  }
+  assert.deepEqual(new Set(catalog.list({}).items.map((entry) => entry.resource)), new Set([first, second, third]));
+
+  t.mock.timers.tick(CATALOG_LIMITS.staleMs + 1);
+  await catalog.refreshOriginProofs();
+  assert.equal((await record(newcomer, listingAccount.address)).status, "success");
+  assert.equal(catalog.list({}).items.some((entry) => entry.resource === first), false, "the oldest stale entry frees a slot");
+  assert.equal(catalog.list({}).pagination.total, 3);
+});
+
+test("a recipient replacement leaves incumbents intact when the domain is already full", async (t) => {
+  const previousDomain = CATALOG_LIMITS.maxEntriesPerDomain;
+  const previousRecipient = CATALOG_LIMITS.maxEntriesPerPayTo;
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 1;
+  t.after(() => {
+    CATALOG_LIMITS.maxEntriesPerDomain = previousDomain;
+    CATALOG_LIMITS.maxEntriesPerPayTo = previousRecipient;
+  });
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(Date.now, async () =>
+    new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase()])));
+  const client = contractAccount(() => "0x1626ba7e");
+  const record = async (url: string, payTo: viem.Address, amount: string) => {
+    const quote = { ...req(payTo), amount };
+    const p = payload(url, bazaar(), payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, payTo), quote, addr(37), client);
+  };
+  const first = "https://api.example.org/first";
+  const second = "https://another.example.com/second";
+  assert.equal((await record(first, listingAccount.address, "1")).status, "success");
+  assert.equal((await record(second, merchant, "1")).status, "success");
+  assert.equal((await record("https://www.example.com/third", listingAccount.address, "2")).rejectedReason, "no room for this domain");
+  assert.deepEqual(new Set(catalog.list({}).items.map((entry) => entry.resource)), new Set([first, second]));
+});
+
+test("one stale entry can free both a recipient slot and a domain slot", async (t) => {
+  const previousDomain = CATALOG_LIMITS.maxEntriesPerDomain;
+  const previousRecipient = CATALOG_LIMITS.maxEntriesPerPayTo;
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  t.after(() => {
+    CATALOG_LIMITS.maxEntriesPerDomain = previousDomain;
+    CATALOG_LIMITS.maxEntriesPerPayTo = previousRecipient;
+  });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const clock = () => Date.now();
+  const catalog = new Catalog(undefined, clock);
+  catalog.requireOriginControl(new OriginVerifier(clock, async () => new Set([listingAccount.address.toLowerCase()])));
+  const client = { request: async () => "0x" } as never;
+  const sale = async (url: string, amount: string) => {
+    const quote = { ...req(listingAccount.address), amount };
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote), quote, addr(37), client);
+  };
+  const outside = "https://api.example.org/stay";
+  const stale = "https://other.example.com/stale";
+  const replacement = "https://other.example.com/replacement";
+  assert.equal((await sale(outside, "1")).status, "success");
+  assert.equal((await sale(stale, "10")).status, "success");
+  t.mock.timers.tick(CATALOG_LIMITS.staleMs + 1);
+  await catalog.refreshOriginProofs();
+  // The weakest recipient entry is active and stronger than the newcomer. The stale route still frees both slots.
+  assert.equal((await sale(outside, "1")).status, "success");
+  assert.equal((await sale(replacement, "1")).status, "success");
+  assert.deepEqual(new Set(catalog.list({}).items.map((entry) => entry.resource)), new Set([outside, replacement]));
+});
+
+test("a recipient's stale route makes room at any strength, whether or not its domain is full", async (t) => {
+  for (const { domainFull, amount } of [
+    { domainFull: false, amount: "1" },
+    { domainFull: true, amount: "1" },
+    // Paid more than the active route, the newcomer still takes the stale one's place.
+    { domainFull: false, amount: "6" },
+  ]) {
+    await t.test(`domain full: ${domainFull}, paid ${amount}`, async (t) => {
+      const previous = { ...CATALOG_LIMITS };
+      t.after(() => Object.assign(CATALOG_LIMITS, previous));
+      CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+      CATALOG_LIMITS.maxEntriesPerDomain = 3;
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const clock = () => Date.now();
+      const catalog = new Catalog(undefined, clock);
+      catalog.requireOriginControl(new OriginVerifier(clock, async () =>
+        new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase()])));
+      const client = contractAccount(() => "0x1626ba7e");
+      const sale = async (route: string, amount: string, payTo: Address = listingAccount.address) => {
+        const quote = { ...req(payTo), amount };
+        const p = payload(`https://api.example.com/${route}`, bazaar(), payTo) as PaymentPayload;
+        return catalog.recordVerified(await signListing(p, quote, payTo), quote, addr(60), client);
+      };
+      assert.equal((await sale("stale", "10")).status, "success");
+      t.mock.timers.tick(CATALOG_LIMITS.staleMs + 1);
+      await catalog.refreshOriginProofs();
+      assert.equal((await sale("active", "5")).status, "success");
+      if (domainFull) assert.equal((await sale("neighbour", "1", merchant)).status, "success");
+      assert.equal((await sale("newcomer", amount)).status, "success");
+      const listed = new Set(catalog.list({}).items.map(({ resource }) => new URL(resource).pathname));
+      assert.deepEqual(listed, new Set(["/active", "/newcomer", ...(domainFull ? ["/neighbour"] : [])]));
+    });
+  }
+});
+
+test("a recipient replacement never takes another recipient's stale route on the same domain", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  CATALOG_LIMITS.maxEntriesPerPayTo = 1;
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const clock = () => Date.now();
+  const catalog = new Catalog(undefined, clock);
+  catalog.requireOriginControl(new OriginVerifier(clock, async () =>
+    new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase()])));
+  const client = contractAccount(() => "0x1626ba7e");
+  const sale = async (route: string, amount: string, payTo: Address = listingAccount.address) => {
+    const quote = { ...req(payTo), amount };
+    const p = payload(`https://api.example.com/${route}`, bazaar(), payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, payTo), quote, addr(61), client);
+  };
+  assert.equal((await sale("neighbour", "1", merchant)).status, "success");
+  t.mock.timers.tick(CATALOG_LIMITS.staleMs + 1);
+  await catalog.refreshOriginProofs();
+  assert.equal((await sale("own", "10")).status, "success");
+  // The domain is full and the neighbour's route is stale, but the recipient's own route is active and paid more.
+  assert.equal((await sale("newcomer", "1")).rejectedReason, "no room for this payTo");
+  assert.deepEqual(new Set(catalog.list({}).items.map(({ resource }) => new URL(resource).pathname)), new Set(["/neighbour", "/own"]));
+});
+
+test("on a full domain a recipient replacement takes the route that frees both slots", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const clock = () => Date.now();
+  const catalog = new Catalog(undefined, clock);
+  catalog.requireOriginControl(new OriginVerifier(clock, async () =>
+    new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase()])));
+  const client = contractAccount(() => "0x1626ba7e");
+  const sale = async (url: string, payTo: Address = listingAccount.address) => {
+    const quote = req(payTo);
+    const p = payload(url, bazaar(), payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, payTo), quote, addr(62), client);
+  };
+  const elsewhere = "https://api.example.org/oldest";
+  assert.equal((await sale(elsewhere)).status, "success");
+  t.mock.timers.tick(1);
+  assert.equal((await sale("https://api.example.com/stale")).status, "success");
+  t.mock.timers.tick(CATALOG_LIMITS.staleMs + 1);
+  await catalog.refreshOriginProofs();
+  assert.equal((await sale("https://api.example.com/neighbour", merchant)).status, "success");
+  // Both of the recipient's routes are stale. The older one is on another domain, so taking it would leave the
+  // domain full and cost a second route.
+  assert.equal((await sale("https://api.example.com/newcomer")).status, "success");
+  assert.deepEqual(new Set(catalog.list({}).items.map(({ resource }) => resource)),
+    new Set([elsewhere, "https://api.example.com/neighbour", "https://api.example.com/newcomer"]));
+});
+
+test("on a domain with room a recipient replacement takes its least recently paid stale route", async (t) => {
+  const previous = CATALOG_LIMITS.maxEntriesPerPayTo;
+  t.after(() => { CATALOG_LIMITS.maxEntriesPerPayTo = previous; });
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const clock = () => Date.now();
+  const catalog = new Catalog(undefined, clock);
+  catalog.requireOriginControl(new OriginVerifier(clock, async () => new Set([listingAccount.address.toLowerCase()])));
+  const client = { request: async () => "0x" } as never;
+  const sale = async (url: string) => {
+    const quote = req(listingAccount.address);
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote), quote, addr(64), client);
+  };
+  assert.equal((await sale("https://api.example.org/oldest")).status, "success");
+  t.mock.timers.tick(1);
+  assert.equal((await sale("https://api.example.com/stale")).status, "success");
+  t.mock.timers.tick(CATALOG_LIMITS.staleMs + 1);
+  await catalog.refreshOriginProofs();
+  // Nothing is freed on the newcomer's domain by preferring a route there, so the oldest route goes.
+  assert.equal((await sale("https://api.example.com/newcomer")).status, "success");
+  assert.deepEqual(new Set(catalog.list({}).items.map(({ resource }) => resource)),
+    new Set(["https://api.example.com/stale", "https://api.example.com/newcomer"]));
+});
+
+test("a newcomer that outpays the recipient's routes replaces the weakest, not the oldest", async (t) => {
+  const previous = CATALOG_LIMITS.maxEntriesPerPayTo;
+  t.after(() => { CATALOG_LIMITS.maxEntriesPerPayTo = previous; });
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const clock = () => Date.now();
+  const catalog = new Catalog(undefined, clock);
+  catalog.requireOriginControl(new OriginVerifier(clock, async () => new Set([listingAccount.address.toLowerCase()])));
+  const client = { request: async () => "0x" } as never;
+  const sale = async (route: string, amount: string) => {
+    const quote = { ...req(listingAccount.address), amount };
+    const p = payload(`https://api.example.com/${route}`, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote), quote, addr(63), client);
+  };
+  assert.equal((await sale("older", "5")).status, "success");
+  t.mock.timers.tick(1);
+  assert.equal((await sale("weakest", "1")).status, "success");
+  assert.equal((await sale("newcomer", "6")).status, "success");
+  assert.deepEqual(new Set(catalog.list({}).items.map(({ resource }) => new URL(resource).pathname)), new Set(["/older", "/newcomer"]));
+});
+
+test("a domain refusal preserves payments already counted toward recipient admission", async (t) => {
+  const previousDomain = CATALOG_LIMITS.maxEntriesPerDomain;
+  const previousRecipient = CATALOG_LIMITS.maxEntriesPerPayTo;
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 1;
+  // After hooks run in order and stop at the first that throws, so the limits go back before the directory is removed.
+  t.after(() => {
+    CATALOG_LIMITS.maxEntriesPerDomain = previousDomain;
+    CATALOG_LIMITS.maxEntriesPerPayTo = previousRecipient;
+  });
+  const dir = mkdtempSync(join(tmpdir(), "x402-domain-waiting-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const catalog = new Catalog(path);
+  const recipients = new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase()]);
+  catalog.requireOriginControl(new OriginVerifier(Date.now, async () => recipients));
+  const client = contractAccount(() => "0x1626ba7e");
+  const sale = async (url: string, amount: string, recipient = listingAccount.address) => {
+    const quote = { ...req(recipient), amount };
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, recipient), quote, addr(40), client);
+  };
+  assert.equal((await sale("https://other.example.org/incumbent", "7")).status, "success");
+  assert.equal((await sale("https://api.example.com/incumbent", "10", merchant)).status, "success");
+  const waiting = "https://api.example.com/waiting";
+  assert.equal((await sale(waiting, "4")).rejectedReason, "no room for this payTo");
+  assert.equal((await sale(waiting, "4")).rejectedReason, "no room for this domain");
+  catalog.flush();
+  const stored = JSON.parse(readFileSync(path, "utf8")) as { pending: { paid: string; versions: { score: number }[] }[] };
+  assert.equal(stored.pending[0]?.paid, "8");
+  assert.ok((stored.pending[0]?.versions[0]?.score ?? 0) > 7);
+});
+
+test("a first payment refused at the domain limit keeps its credit", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  const dir = mkdtempSync(join(tmpdir(), "x402-domain-first-refusal-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 1;
+  const path = join(dir, "catalog.json");
+  const catalog = new Catalog(path);
+  catalog.requireOriginControl(new OriginVerifier(Date.now, async () =>
+    new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase()])));
+  const client = contractAccount(() => "0x1626ba7e");
+  const sale = async (url: string, amount: string, recipient: Address = listingAccount.address) => {
+    const quote = { ...req(recipient), amount };
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, recipient), quote, addr(41), client);
+  };
+  const paidSoFar = () => {
+    catalog.flush();
+    return (JSON.parse(readFileSync(path, "utf8")) as { pending?: { paid: string }[] }).pending?.map(({ paid }) => paid);
+  };
+  assert.equal((await sale("https://other.example.org/incumbent", "10")).status, "success");
+  assert.equal((await sale("https://api.example.com/incumbent", "1", merchant)).status, "success");
+  // Paid more than the recipient's listing, the route is refused only for the domain; the next payment adds to it.
+  const route = "https://api.example.com/waiting";
+  assert.equal((await sale(route, "11")).rejectedReason, "no room for this domain");
+  assert.deepEqual(paidSoFar(), ["11"]);
+  assert.equal((await sale(route, "11")).rejectedReason, "no room for this domain");
+  assert.deepEqual(paidSoFar(), ["22"]);
+});
+
+/** A catalog with origin control whose origins confirm the merchant and `addr(70)` to `addr(99)`, unless `verifier` is given. */
+function waitingRoutesCatalog(path?: string, verifier?: OriginVerifier) {
+  const catalog = new Catalog(path);
+  catalog.requireOriginControl(verifier ?? new OriginVerifier(Date.now, async () =>
+    new Set([merchant.toLowerCase(), ...Array.from({ length: 30 }, (_, i) => addr(70 + i))])));
+  const client = contractAccount(() => "0x1626ba7e");
+  const sale = async (url: string, payTo: string, payer: string, amount = "1") => {
+    const quote = { ...req(payTo as Address), amount };
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, payTo as Address), quote, payer, client);
+  };
+  return { catalog, sale };
+}
+
+const waitingRoutes = (catalog: Catalog) =>
+  [...(catalog as unknown as { pending: Map<string, { versions: { entry: { resource: string } }[] }> }).pending.values()]
+    .map((row) => row.versions[0]!.entry.resource);
+
+/** Drop the saved host confirmations of waiting routes, as in a catalog saved before their domain limit existed. */
+function savedBeforeDomainLimit(path: string) {
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending?: { confirmed?: boolean }[] };
+  assert.ok(saved.pending?.some((row) => row.confirmed), "the catalog saves them");
+  for (const row of saved.pending ?? []) delete row.confirmed;
+  writeFileSync(path, JSON.stringify(saved));
+}
+
+test("a refused route replaces only a waiting route paid no more, on its own domain or on the domains with the most", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 3;
+  CATALOG_LIMITS.maxPendingKeys = 5;
+  const { catalog, sale } = waitingRoutesCatalog();
+  for (const route of ["a", "b"]) assert.equal((await sale(`https://shop.example.org/${route}`, merchant, addr(40), "1000")).status, "success");
+  const earned = ["https://shop.example.org/w1", "https://shop.example.org/w2"];
+  for (const url of earned) assert.equal((await sale(url, merchant, addr(41), "100")).rejectedReason, "no room for this domain");
+  // Another party fills domains of its own, then pays for routes on them from fresh addresses.
+  let recipient = 70;
+  for (const host of ["s.attacker.example", "s.attacker.net", "s.attacker.org"]) {
+    for (const route of ["a", "b"]) assert.equal((await sale(`https://${host}/${route}`, addr(recipient), addr(recipient++))).status, "success");
+  }
+  const refused = async (url: string, amount: string) => (await sale(url, addr(recipient++), addr(99), amount)).rejectedReason;
+  for (let i = 0; i < 3; i++) assert.equal(await refused(`https://x${i}.attacker.example/r`, "2"), "no room for this domain");
+  const kept = ["https://x1.attacker.example/r", "https://x2.attacker.example/r"];
+  assert.deepEqual(waitingRoutes(catalog), [...earned, ...kept], "a domain keeps as many waiting routes as it can list");
+  const smaller = "https://y.attacker.net/r";
+  assert.equal(await refused(smaller, "1"), "no room for this domain");
+  // Over the total, a route paid less than every route of the domains with the most is not remembered.
+  assert.equal(await refused("https://z1.attacker.org/r", "1"), "no room for this domain");
+  assert.deepEqual(waitingRoutes(catalog), [...earned, ...kept, smaller]);
+  // One paid more replaces their least paid: not a route of the recipient with the most, and not a cheaper route
+  // on a domain with fewer.
+  assert.equal(await refused("https://z2.attacker.org/r", "3"), "no room for this domain");
+  assert.deepEqual(waitingRoutes(catalog), [...earned, kept[1], smaller, "https://z2.attacker.org/r"]);
+});
+
+test("a recipient keeps its limit of waiting routes across domains, the least paid forgotten first", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  const { catalog, sale } = waitingRoutesCatalog();
+  for (const route of ["a", "b"]) assert.equal((await sale(`https://shop.example.org/${route}`, merchant, addr(40), "1000")).status, "success");
+  const routes = ["https://one.example.com/r", "https://two.example.net/r", "https://three.example.org/r"];
+  for (const [i, url] of routes.entries()) {
+    assert.equal((await sale(url, merchant, addr(41), ["20", "10", "30"][i])).rejectedReason, "no room for this payTo");
+  }
+  assert.deepEqual(waitingRoutes(catalog), [routes[0], routes[2]]);
+});
+
+test("a recipient's limit on waiting routes also counts routes whose host has not answered yet", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-recipient-unanswered-", { maxEntriesPerPayTo: 2 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  for (const route of ["a", "b"]) assert.equal((await sale(`https://shop.example.org/${route}`, merchant, addr(40), "1000")).status, "success");
+  const unanswered = ["https://silent.example.com/w", "https://silent.example.net/w"];
+  for (const [i, url] of unanswered.entries()) {
+    assert.equal((await sale(url, merchant, addr(41), String(10 + i))).rejectedReason, "no room for this payTo");
+  }
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  const { catalog: reopened, sale: pay } = waitingRoutesCatalog(path, new OriginVerifier(Date.now, async (origin) =>
+    origin.startsWith("https://silent.") ? undefined : new Set([merchant.toLowerCase()])));
+  const fresh = ["https://live.example.org/n1", "https://live.example.org/n2"];
+  for (const [i, url] of fresh.entries()) {
+    assert.equal((await pay(url, merchant, addr(42), String(100 + i))).rejectedReason, "no room for this payTo");
+  }
+  reopened.flush();
+  assert.deepEqual(waitingRoutes(reopened), fresh);
+});
+
+test("a refused route that does not fit every limit on waiting routes costs no other route its place", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  const { catalog, sale } = waitingRoutesCatalog();
+  for (const route of ["a", "b"]) assert.equal((await sale(`https://d1.example.org/${route}`, merchant, addr(40), "1000")).status, "success");
+  assert.equal((await sale("https://d1.example.org/x", merchant, addr(41), "10")).rejectedReason, "no room for this payTo");
+  assert.equal((await sale("https://d3.example.com/y", merchant, addr(41), "50")).rejectedReason, "no room for this payTo");
+  for (const [i, route] of ["a", "b"].entries()) assert.equal((await sale(`https://d2.example.net/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  for (const [i, route] of ["p", "q"].entries()) {
+    assert.equal((await sale(`https://d2.example.net/${route}`, addr(72 + i), addr(42), "100")).rejectedReason, "no room for this domain");
+  }
+  const before = waitingRoutes(catalog);
+  // Paid more than the recipient's cheapest waiting route but less than any on its domain: the domain would forget
+  // it again, so the recipient's route stays.
+  assert.equal((await sale("https://d2.example.net/r", merchant, addr(43), "20")).rejectedReason, "no room for this payTo");
+  assert.deepEqual(waitingRoutes(catalog), before);
+});
+
+test("waiting routes loaded over the domain limit are trimmed as their hosts confirm them, after any denial", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-domain-load-", { maxEntriesPerDomain: 4, maxEntriesPerPayTo: 4 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  let recipient = 70;
+  const fill = async (host: string) => {
+    for (const route of ["a", "b", "c", "d"]) assert.equal((await sale(`https://${host}/${route}`, addr(recipient), addr(recipient++))).status, "success");
+  };
+  const wait = async (url: string, amount: string) =>
+    assert.equal((await sale(url, addr(recipient++), addr(42), amount)).rejectedReason, "no room for this domain");
+  await fill("s.d2.example.net");
+  const confirmed = "https://good.d2.example.net/g";
+  await wait(confirmed, "10");
+  for (const [i, route] of ["r1", "r2"].entries()) await wait(`https://revoked.d2.example.net/${route}`, String(20 + 10 * i));
+  await fill("w.d4.example.org");
+  const others = ["h1", "h2", "h3", "h4"].map((route) => `https://w.d4.example.org/${route}`);
+  for (const [i, url] of others.entries()) await wait(url, String(10 * (i + 1)));
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  const reopened = new Catalog(path);
+  const recipients = new Set(Array.from({ length: 30 }, (_, i) => addr(70 + i)));
+  reopened.requireOriginControl(new OriginVerifier(Date.now, async (origin) =>
+    origin === "https://revoked.d2.example.net" ? new Set<string>() : recipients));
+  assert.equal(waitingRoutes(reopened).length, 7, "nothing is forgotten before the hosts are checked");
+  // Hosts are checked in name order, so the good host's check runs before the revoked host's denial; the other
+  // domain has one host, so one check trims it.
+  await reopened.refreshOriginProofs();
+  // The confirmed route stays although the revoked host's routes were paid more; the other domain keeps its best
+  // paid.
+  const kept = [confirmed, others[3]!];
+  assert.deepEqual(waitingRoutes(reopened), kept);
+  reopened.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { versions: { entry: { resource: string } }[] }[] };
+  assert.deepEqual(saved.pending.map((row) => row.versions[0]!.entry.resource), kept);
+});
+
+test("a payment on a migrated domain counts only the waiting routes their hosts have confirmed", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-domain-payment-", { maxEntriesPerDomain: 3, maxEntriesPerPayTo: 3 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  for (const [i, route] of ["a", "b", "c"].entries()) assert.equal((await sale(`https://s.d2.example.net/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  const confirmed = "https://good.d2.example.net/g";
+  assert.equal((await sale(confirmed, addr(73), addr(42), "100")).rejectedReason, "no room for this domain");
+  const unanswered = ["https://flaky.d2.example.net/f1", "https://flaky.d2.example.net/f2"];
+  for (const [i, url] of unanswered.entries()) {
+    assert.equal((await sale(url, addr(74 + i), addr(42), ["300", "5"][i])).rejectedReason, "no room for this domain");
+  }
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  const recipients = new Set(Array.from({ length: 30 }, (_, i) => addr(70 + i)));
+  let clock = 0;
+  let flaky: ReadonlySet<string> | undefined;
+  const { catalog: reopened, sale: pay } = waitingRoutesCatalog(path, new OriginVerifier(() => clock, async (origin) =>
+    origin === "https://flaky.d2.example.net" ? flaky : recipients));
+  // The flaky host cannot be read yet, so its routes neither count nor go: a payment for the confirmed route keeps
+  // it, and a new route on that host competes with it alone.
+  await reopened.refreshOriginProofs();
+  assert.equal((await pay(confirmed, addr(73), addr(43), "100")).rejectedReason, "no room for this domain");
+  assert.equal((await pay("https://good.d2.example.net/n", addr(76), addr(43), "150")).rejectedReason, "no room for this domain");
+  assert.deepEqual(waitingRoutes(reopened), [...unanswered, confirmed]);
+  flaky = new Set<string>();
+  clock += 31_000;
+  await reopened.refreshOriginProofs();
+  reopened.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { paid: string; versions: { entry: { resource: string } }[] }[] };
+  assert.deepEqual(saved.pending.map((row) => [row.versions[0]!.entry.resource, row.paid]), [[confirmed, "200"]]);
+});
+
+test("a payment adds to what its waiting route had earned even when its own origin check trims the domain first", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-domain-own-check-", { maxEntriesPerDomain: 3, maxEntriesPerPayTo: 3 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  for (const [i, route] of ["a", "b", "c"].entries()) assert.equal((await sale(`https://s.d2.example.net/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  const routes = ["w1", "w2", "w3"].map((route) => `https://good.d2.example.net/${route}`);
+  for (const [i, url] of routes.entries()) {
+    assert.equal((await sale(url, addr(73 + i), addr(42), ["10", "11", "1000"][i])).rejectedReason, "no room for this domain");
+  }
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  const { catalog: reopened, sale: pay } = waitingRoutesCatalog(path);
+  // The payment's own origin check is the host's first answer, and it trims the domain before the payment is
+  // recorded. The payment still adds to the route's 10, so the route paid 11 is the one forgotten.
+  assert.equal((await pay(routes[0]!, addr(73), addr(43), "10")).rejectedReason, "no room for this domain");
+  reopened.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { paid: string; versions: { score: number; entry: { resource: string } }[] }[] };
+  assert.deepEqual(saved.pending.map((row) => [row.versions[0]!.entry.resource, row.paid]), [[routes[2], "1000"], [routes[0], "20"]]);
+  assert.ok(saved.pending[1]!.versions[0]!.score > 10, "its version keeps what it had earned too");
+});
+
+test("a payment for a waiting route that expires while the payment is checked starts the route again from nothing", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-waiting-expired-in-check-", { maxEntriesPerPayTo: 1 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  assert.equal((await sale("https://shop.example.org/a", merchant, addr(40), "1000")).status, "success");
+  const route = "https://shop.example.org/w";
+  assert.equal((await sale(route, merchant, addr(41), "10")).rejectedReason, "no room for this payTo");
+  catalog.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { lastPaid: number; paid: string }[] };
+  saved.pending[0]!.lastPaid = Date.now() - CATALOG_LIMITS.staleMs + 5_000;
+  writeFileSync(path, JSON.stringify(saved));
+  // The origin answers ten seconds later, by which time the route has gone unpaid for longer than it is kept.
+  let ahead = 0;
+  const reopened = open(() => Date.now() + ahead);
+  reopened.requireOriginControl(new OriginVerifier(Date.now, async () => {
+    ahead = 10_000;
+    return new Set([merchant.toLowerCase()]);
+  }));
+  const quote = { ...req(merchant), amount: "10" };
+  const p = payload(route, bazaar(), quote.payTo) as PaymentPayload;
+  const status = await reopened.recordVerified(await signListing(p, quote, merchant), quote, addr(42), contractAccount(() => "0x1626ba7e"));
+  assert.equal(status.rejectedReason, "no room for this payTo");
+  reopened.flush();
+  assert.deepEqual((JSON.parse(readFileSync(path, "utf8")) as { pending: { paid: string }[] }).pending.map(({ paid }) => paid), ["10"]);
+});
+
+test("a payment adds to what its listing had earned when its own origin check trims the listing from a migrated domain", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-listing-domain-own-check-", { maxEntriesPerDomain: 3 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  const routes = ["oldest", "older", "newest"].map((route) => `https://api.example.com/${route}`);
+  for (const url of routes) assert.equal((await sale(url, merchant, addr(41), "10")).status, "success");
+  // The oldest listing also earned 5 for other details, which keep competing with the version it serves.
+  const other = bazaar();
+  other.info.output = { type: "json", example: { other: true } };
+  const quote = { ...req(merchant), amount: "5" };
+  const p = payload(routes[0]!, other, quote.payTo) as PaymentPayload;
+  const status = await catalog.recordVerified(await signListing(p, quote, merchant), quote, addr(43), contractAccount(() => "0x1626ba7e"));
+  assert.equal(status.rejectedReason, "another version of this listing has more recent payments");
+  catalog.flush();
+  // The least recently paid listing was last paid more than a week ago: stale, but still listed with what it earned.
+  const stored = JSON.parse(readFileSync(path, "utf8")) as Record<string, { resource?: string; lastUpdated: string }>;
+  for (const value of Object.values(stored)) {
+    if (value.resource === routes[0]) value.lastUpdated = new Date(Date.now() - CATALOG_LIMITS.staleMs - 60_000).toISOString();
+  }
+  writeFileSync(path, JSON.stringify(stored));
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  const { catalog: reopened, sale: pay } = waitingRoutesCatalog(path);
+  // The payment's own origin check is the host's first answer, and its trim forgets the listing before the payment is
+  // recorded. The payment still adds to what the listing had earned; the domain has no stale slot, so it waits.
+  assert.equal((await pay(routes[0]!, merchant, addr(42), "10")).rejectedReason, "no room for this domain");
+  reopened.flush();
+  assert.deepEqual(reopened.list({}).items.map(({ resource }) => resource).sort(), routes.slice(1).sort());
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { paid: string; versions: { score: number; entry: { resource: string } }[] }[] };
+  assert.deepEqual(saved.pending.map((row) => [row.versions[0]!.entry.resource, row.paid]), [[routes[0], "25"]]);
+  const scores = saved.pending[0]!.versions.map(({ score }) => Math.round(score));
+  assert.deepEqual(scores, [20, 5], "its versions keep what they had earned too");
+});
+
+/** A payment of 10 to the merchant for `route`, by `payer`, whose signature check waits for `release`. */
+async function heldSale(catalog: Catalog, route: string, payer: string, answer?: string) {
+  const held = heldContractAccount(answer);
+  const quote = { ...req(merchant), amount: "10" };
+  const p = payload(route, bazaar(), quote.payTo) as PaymentPayload;
+  const result = catalog.recordVerified(await signListing(p, quote, merchant), quote, payer, held.client);
+  await held.reached;
+  return { result, release: held.release };
+}
+
+/**
+ * A recipient limited to one listing, whose listing paid 10 is replaced by its other route, paid `rival`, while
+ * payments of 10 for the listing wait in their signature checks: one per ERC-1271 `answers` (one valid by default).
+ */
+async function listingForgottenInCheck(t: TestContext, prefix: string, rival: string, ...answers: string[]) {
+  const { path } = catalogOnDisk(t, prefix, { maxEntriesPerPayTo: 1 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  const route = "https://shop.example.org/listed";
+  assert.equal((await sale(route, merchant, addr(41), "10")).status, "success");
+  const checks: Awaited<ReturnType<typeof heldSale>>[] = [];
+  for (const answer of answers.length ? answers : ["0x1626ba7e"]) checks.push(await heldSale(catalog, route, addr(50 + checks.length), answer));
+  assert.equal((await sale("https://shop.example.org/other", merchant, addr(43), rival)).status, "success");
+  assert.deepEqual(catalog.list({}).items.map(({ resource }) => resource), ["https://shop.example.org/other"]);
+  return { path, catalog, sale, route, check: checks[0]!, checks };
+}
+
+/** The saved catalog's listed and waiting routes, each with what it was paid. */
+function savedCredit(catalog: Catalog, path: string) {
+  catalog.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  const pending = (saved.pending ?? []) as { paid: string; versions: { entry: { resource: string } }[] }[];
+  const listed = Object.values(saved) as { resource?: string; paid?: string }[];
+  return {
+    listed: listed.filter((row) => row.resource).map((row) => [row.resource, row.paid]),
+    waiting: pending.map((row) => [row.versions[0]!.entry.resource, row.paid]),
+  };
+}
+
+/** How many routes have payments being checked, and how many forgotten routes are held for them. */
+const inCheck = (catalog: Catalog) => {
+  const { checking, forgotten } = catalog as unknown as { checking: Map<string, unknown>; forgotten: Map<string, unknown> };
+  return { checking: checking.size, forgotten: forgotten.size };
+};
+
+test("a listing replaced while a payment for it is checked gets back with what it had earned and the payment", async (t) => {
+  // Paid more than the listing had earned, the recipient's other route takes its place while the payment is checked.
+  const { path, catalog, route, check } = await listingForgottenInCheck(t, "x402-listing-replaced-in-check-", "15");
+  check.release();
+  // With the payment counted, the listing has earned more than that route, so it takes the place back.
+  assert.equal((await check.result).status, "success");
+  assert.deepEqual(savedCredit(catalog, path), { listed: [[route, "20"]], waiting: [] });
+});
+
+test("a later payment for a route forgotten while a payment for it is checked takes back what the route had earned", async (t) => {
+  const { path, catalog, sale, route, check } = await listingForgottenInCheck(t, "x402-forgotten-route-paid-again-", "25");
+  // A payment made after the route was forgotten is recorded first, and takes back the 10 the route had earned.
+  assert.equal((await sale(route, merchant, addr(44), "10")).rejectedReason, "no room for this payTo");
+  assert.deepEqual(savedCredit(catalog, path).waiting, [[route, "20"]]);
+  check.release();
+  // The payment checked since before adds to that, without the 10 again, and outpays the other route.
+  assert.equal((await check.result).status, "success");
+  assert.deepEqual(savedCredit(catalog, path), { listed: [[route, "30"]], waiting: [] });
+  assert.deepEqual(inCheck(catalog), { checking: 0, forgotten: 0 });
+});
+
+test("a later payment that lists a route forgotten while a payment for it is checked brings back what it had earned once", async (t) => {
+  const { path, catalog, sale, route, check } = await listingForgottenInCheck(t, "x402-forgotten-route-listed-again-", "15");
+  // With the 10 the route had earned, a payment made after it was forgotten outpays the other route.
+  assert.equal((await sale(route, merchant, addr(44), "10")).status, "success");
+  check.release();
+  assert.equal((await check.result).status, "success");
+  assert.deepEqual(savedCredit(catalog, path), { listed: [[route, "30"]], waiting: [] });
+});
+
+test("a route forgotten twice while a payment for it is checked keeps what it had earned each time", async (t) => {
+  const { path, catalog, sale, route, check } = await listingForgottenInCheck(t, "x402-forgotten-route-twice-", "25");
+  assert.equal((await sale(route, merchant, addr(44), "10")).rejectedReason, "no room for this payTo");
+  // The recipient's next route waits paid more than this one's 20, so its waiting-route limit forgets this one again.
+  const next = "https://shop.example.org/next";
+  assert.equal((await sale(next, merchant, addr(45), "21")).rejectedReason, "no room for this payTo");
+  assert.deepEqual(waitingRoutes(catalog), [next]);
+  check.release();
+  assert.equal((await check.result).status, "success");
+  assert.deepEqual(savedCredit(catalog, path), { listed: [[route, "30"]], waiting: [[next, "21"]] });
+});
+
+test("a forgotten route's credit stays held while any payment being checked when it was forgotten is still checked", async (t) => {
+  // Both payments being checked when the listing is replaced fail their signature checks.
+  const { path, catalog, sale, route, checks } = await listingForgottenInCheck(t, "x402-forgotten-route-awaited-", "25", "0xffffffff", "0xffffffff");
+  const [first, second] = checks as [typeof checks[0], typeof checks[0]];
+  first.release();
+  assert.equal((await first.result).rejectedReason, "a valid merchant listing signature is required");
+  // The other is still checked, so a payment recorded now takes back the 10 the route had earned.
+  assert.equal((await sale(route, merchant, addr(44), "10")).rejectedReason, "no room for this payTo");
+  second.release();
+  assert.equal((await second.result).rejectedReason, "a valid merchant listing signature is required");
+  assert.deepEqual(savedCredit(catalog, path).waiting, [[route, "20"]]);
+  assert.deepEqual(inCheck(catalog), { checking: 0, forgotten: 0 });
+});
+
+test("a forgotten route's credit is held only until the payments being checked when it was forgotten end", async (t) => {
+  // The payment being checked when the listing is replaced fails its signature check.
+  const { path, catalog, route, check } = await listingForgottenInCheck(t, "x402-forgotten-route-dropped-", "25", "0xffffffff");
+  const later = await heldSale(catalog, route, addr(44));
+  check.release();
+  assert.equal((await check.result).rejectedReason, "a valid merchant listing signature is required");
+  // A payment made after the route was forgotten does not take back what it had earned once those payments end.
+  later.release();
+  assert.equal((await later.result).rejectedReason, "no room for this payTo");
+  assert.deepEqual(savedCredit(catalog, path), { listed: [["https://shop.example.org/other", "25"]], waiting: [[route, "10"]] });
+  assert.deepEqual(inCheck(catalog), { checking: 0, forgotten: 0 });
+});
+
+test("a payment adds to what its route had when forgotten, payments recorded during its checks included", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-forgotten-in-check-", { maxEntriesPerDomain: 3, maxEntriesPerPayTo: 3 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  for (const [i, route] of ["a", "b", "c"].entries()) assert.equal((await sale(`https://s.d2.example.net/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  const route = "https://good.d2.example.net/w";
+  const rival = "https://other.d2.example.net/w";
+  assert.equal((await sale(route, addr(73), addr(42), "10")).rejectedReason, "no room for this domain");
+  assert.equal((await sale(rival, addr(74), addr(42), "30")).rejectedReason, "no room for this domain");
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  const { catalog: reopened, sale: pay } = waitingRoutesCatalog(path);
+  // A payment waits for its chain call. Meanwhile another payment for the route is recorded, and then the other
+  // host's first check trims the domain, forgetting the route as the least paid.
+  const held = heldContractAccount();
+  const quote = { ...req(addr(73) as Address), amount: "2000" };
+  const p = payload(route, bazaar(), quote.payTo) as PaymentPayload;
+  const paying = reopened.recordVerified(await signListing(p, quote, addr(73) as Address), quote, addr(43), held.client);
+  await held.reached;
+  assert.equal((await pay(route, addr(73), addr(44), "10")).rejectedReason, "no room for this domain");
+  await reopened.refreshOriginProofs();
+  assert.deepEqual(waitingRoutes(reopened), [rival]);
+  held.release();
+  assert.equal((await paying).rejectedReason, "no room for this domain");
+  assert.deepEqual(inCheck(reopened), { checking: 0, forgotten: 0 }, "nothing is followed or held once recorded");
+  reopened.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { paid: string; versions: { score: number; entry: { resource: string } }[] }[] };
+  assert.deepEqual(saved.pending.map((row) => [row.versions[0]!.entry.resource, row.paid]), [[route, "2020"]]);
+  const scored = saved.pending[0]!.versions.reduce((sum, v) => sum + v.score, 0);
+  assert.ok(Math.abs(scored - 2020) < 1, `its versions count the same payments: ${scored}`);
+});
+
+test("a payment for a waiting route that a trim forgets and that expires while the payment is checked starts it again", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-forgotten-expired-", { maxEntriesPerDomain: 3, maxEntriesPerPayTo: 3 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  for (const [i, route] of ["a", "b", "c"].entries()) assert.equal((await sale(`https://s.d2.example.net/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  const routes = ["w1", "w2", "w3"].map((route) => `https://good.d2.example.net/${route}`);
+  for (const [i, url] of routes.entries()) {
+    assert.equal((await sale(url, addr(73 + i), addr(42), ["10", "11", "1000"][i])).rejectedReason, "no room for this domain");
+  }
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { pending: { lastPaid: number; versions: { entry: { resource: string } }[] }[] };
+  saved.pending.find((row) => row.versions[0]!.entry.resource === routes[0])!.lastPaid = Date.now() - CATALOG_LIMITS.staleMs + 5_000;
+  writeFileSync(path, JSON.stringify(saved));
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  // The payment's own origin check trims the route as the least paid, and answers ten seconds later, by which time
+  // the route has gone unpaid for longer than it is kept.
+  let ahead = 0;
+  const reopened = new Catalog(path, () => Date.now() + ahead);
+  const recipients = new Set(Array.from({ length: 30 }, (_, i) => addr(70 + i)));
+  reopened.requireOriginControl(new OriginVerifier(Date.now, async () => {
+    ahead = 10_000;
+    return recipients;
+  }));
+  const quote = { ...req(addr(73) as Address), amount: "10" };
+  const p = payload(routes[0]!, bazaar(), quote.payTo) as PaymentPayload;
+  const status = await reopened.recordVerified(await signListing(p, quote, addr(73) as Address), quote, addr(43), contractAccount(() => "0x1626ba7e"));
+  assert.equal(status.rejectedReason, "no room for this domain");
+  reopened.flush();
+  // Paid 10 from nothing, the route is again the least paid, so the routes paid more stay.
+  const after = JSON.parse(readFileSync(path, "utf8")) as { pending: { paid: string; versions: { entry: { resource: string } }[] }[] };
+  assert.deepEqual(after.pending.map((row) => [row.versions[0]!.entry.resource, row.paid]), [[routes[1], "11"], [routes[2], "1000"]]);
+});
+
+test("a host check trims a migrated domain's waiting routes across its hosts, counting those confirmed before", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-domain-hosts-", { maxEntriesPerDomain: 3, maxEntriesPerPayTo: 3 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  for (const [i, route] of ["a", "b", "c"].entries()) assert.equal((await sale(`https://s.d.example.com/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  const routes = ["https://a.d.example.com/w1", "https://b.d.example.com/w2"];
+  for (const [i, url] of routes.entries()) {
+    assert.equal((await sale(url, addr(73 + i), addr(42), String(10 * (i + 1)))).rejectedReason, "no room for this domain");
+  }
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  const recipients = new Set(Array.from({ length: 30 }, (_, i) => addr(70 + i)));
+  let clock = 0;
+  let up = "https://a.d.example.com";
+  const { catalog: reopened } = waitingRoutesCatalog(path, new OriginVerifier(() => clock, async (origin) =>
+    origin === up || origin === "https://s.d.example.com" ? recipients : undefined));
+  await reopened.refreshOriginProofs();
+  // Each host holds one route, within the limit alone. The first host confirms and then stops answering; when the
+  // second confirms, its check still counts the first host's route and keeps the better paid.
+  up = "https://b.d.example.com";
+  clock += 2 * 60 * 60_000;
+  await reopened.refreshOriginProofs();
+  reopened.flush();
+  assert.deepEqual(waitingRoutes(reopened), [routes[1]]);
+});
+
+test("a waiting route keeps counting toward its domain's limit when its host stops answering, and after a restart", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-domain-silent-", { maxEntriesPerDomain: 2 });
+  const recipients = new Set(Array.from({ length: 30 }, (_, i) => addr(70 + i)));
+  let clock = 0;
+  let silent = "";
+  const verifier = () => new OriginVerifier(() => clock, async (origin) => (origin === silent ? undefined : recipients));
+  const { catalog, sale } = waitingRoutesCatalog(path, verifier());
+  for (const [i, route] of ["a", "b"].entries()) assert.equal((await sale(`https://s.d.example.com/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  const routes = ["https://a.d.example.com/w1", "https://b.d.example.com/w2", "https://b.d.example.com/w3", "https://c.d.example.com/w4"];
+  for (const [i, url] of routes.slice(0, 2).entries()) {
+    assert.equal((await sale(url, addr(72 + i), addr(42), String(10 * (i + 1)))).rejectedReason, "no room for this domain");
+  }
+  // The first host's proof expires unanswered. Its route still holds a place, so a domain cannot take turns between
+  // its hosts to keep more waiting routes than its limit.
+  silent = "https://a.d.example.com";
+  clock += 2 * 60 * 60_000;
+  await catalog.refreshOriginProofs();
+  assert.equal((await sale(routes[2]!, addr(74), addr(42), "30")).rejectedReason, "no room for this domain");
+  assert.deepEqual(waitingRoutes(catalog), routes.slice(1, 3));
+  // Nor by a restart while the host of the remaining routes is silent: their saved confirmation still counts.
+  catalog.flush();
+  silent = "https://b.d.example.com";
+  const { catalog: reopened, sale: pay } = waitingRoutesCatalog(path, verifier());
+  await reopened.refreshOriginProofs();
+  assert.equal((await pay(routes[3]!, addr(75), addr(42), "40")).rejectedReason, "no room for this domain");
+  reopened.flush();
+  assert.deepEqual(waitingRoutes(reopened), routes.slice(2));
+});
+
+test("a host check that only confirms waiting routes is saved, and routes whose host has not answered stay unconfirmed", async (t) => {
+  const { path } = catalogOnDisk(t, "x402-waiting-domain-confirmation-", { maxEntriesPerDomain: 3, maxEntriesPerPayTo: 3 });
+  const { catalog, sale } = waitingRoutesCatalog(path);
+  for (const [i, route] of ["a", "b", "c"].entries()) assert.equal((await sale(`https://s.d.example.com/${route}`, addr(70 + i), addr(70 + i))).status, "success");
+  const routes = ["https://a.d.example.com/w1", "https://b.d.example.com/w2", "https://c.d.example.com/w3"];
+  for (const [i, url] of routes.entries()) {
+    assert.equal((await sale(url, addr(73 + i), addr(42), ["10", "20", "5"][i])).rejectedReason, "no room for this domain");
+  }
+  catalog.flush();
+  savedBeforeDomainLimit(path);
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  const recipients = new Set(Array.from({ length: 30 }, (_, i) => addr(70 + i)));
+  let up = "https://a.d.example.com";
+  const verifier = () => new OriginVerifier(Date.now, async (origin) => (origin === up ? recipients : undefined));
+  // Only the first host answers. Its route is within the limit alone, so nothing goes, but its confirmation is saved.
+  const { catalog: first } = waitingRoutesCatalog(path, verifier());
+  await first.refreshOriginProofs();
+  assert.deepEqual(waitingRoutes(first), routes);
+  first.flush();
+  // After a restart only the third host answers: its route and the first host's are over the limit, so the cheaper
+  // goes. The second host's route has never been confirmed, so it neither counts nor goes.
+  up = "https://c.d.example.com";
+  const { catalog: second } = waitingRoutesCatalog(path, verifier());
+  await second.refreshOriginProofs();
+  second.flush();
+  assert.deepEqual(waitingRoutes(second), routes.slice(0, 2));
+});
+
+test("a recipient replacement can free a domain and catalog slot at the same time", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  CATALOG_LIMITS.maxEntries = 1;
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 1;
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(Date.now, async () => new Set([listingAccount.address.toLowerCase()])));
+  const client = { request: async () => "0x" } as never;
+  const sale = async (route: string, amount: string) => {
+    const quote = { ...req(listingAccount.address), amount };
+    const p = payload(`https://api.example.com/${route}`, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote), quote, addr(52), client);
+  };
+  assert.equal((await sale("incumbent", "1")).status, "success");
+  assert.equal((await sale("replacement", "2")).status, "success");
+  assert.deepEqual(catalog.list({}).items.map(({ resource }) => resource), ["https://api.example.com/replacement"]);
+});
+
+test("without origin control a recipient replacement in a full catalog needs no payer count", (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  CATALOG_LIMITS.maxEntries = 2;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 1;
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  const catalog = new Catalog();
+  const sale = (url: string, payTo: string, payer: string, amount = "1") =>
+    catalog.record(payload(url, bazaar(), payTo) as never, { ...req(payTo as Address), amount }, new Date(), payer);
+  for (const [url, payTo] of [["https://api.example.com/incumbent", merchant], ["https://other.example.org/popular", addr(77)]]) {
+    for (const payer of [addr(1), addr(2), addr(3)]) assert.equal(sale(url!, payTo!, payer).status, "success");
+  }
+  // One payer, but paid more than the recipient's listing: the recipient's slot is the catalog slot it needs.
+  assert.equal(sale("https://api.example.com/replacement", merchant, addr(4), "10").status, "success");
+  assert.deepEqual(new Set(catalog.list({}).items.map(({ resource }) => resource)), new Set(["https://api.example.com/replacement", "https://other.example.org/popular"]));
+});
+
+test("domain quota migration retains confirmed entries before trimming", async (t) => {
+  const previous = CATALOG_LIMITS.maxEntriesPerDomain;
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  t.after(() => { CATALOG_LIMITS.maxEntriesPerDomain = previous; });
+  const dir = mkdtempSync(join(tmpdir(), "x402-domain-quota-migration-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const catalog = new Catalog(path);
+  const client = contractAccount(() => "0x1626ba7e");
+  for (const [name, recipient] of [["older", listingAccount.address], ["retained", listingAccount.address], ["revoked", merchant]] as const) {
+    const quote = req(recipient);
+    const p = payload(`https://api.example.com/${name}`, bazaar(), quote.payTo) as PaymentPayload;
+    assert.equal((await catalog.recordVerified(await signListing(p, quote, recipient), quote, addr(9), client)).status, "success");
+  }
+  catalog.flush();
+  const stored = JSON.parse(readFileSync(path, "utf8")) as Record<string, { lastUpdated: string }>;
+  for (const [key, value] of Object.entries(stored)) {
+    if (key.includes("/retained")) value.lastUpdated = new Date(Date.now() - 60_000).toISOString();
+    // A confirmed entry over the domain quota: the least recently paid one is trimmed.
+    if (key.includes("/older")) value.lastUpdated = new Date(Date.now() - 120_000).toISOString();
+  }
+  writeFileSync(path, JSON.stringify(stored));
+  const migrated = new Catalog(path);
+  migrated.requireOriginControl(new OriginVerifier(Date.now, async () => new Set([listingAccount.address.toLowerCase()])));
+  await migrated.refreshOriginProofs();
+  // The trim's save is written now, not after the directory is gone.
+  migrated.flush();
+  assert.deepEqual(migrated.list({}).items.map((entry) => entry.resource), ["https://api.example.com/retained"]);
+});
+
+test("a migrated catalog is trimmed to the domain quota across hosts once each host confirms", async (t) => {
+  const previous = CATALOG_LIMITS.maxEntriesPerDomain;
+  t.after(() => { CATALOG_LIMITS.maxEntriesPerDomain = previous; });
+  const dir = mkdtempSync(join(tmpdir(), "x402-domain-quota-hosts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const catalog = new Catalog(path);
+  const client = { request: async () => "0x" } as never;
+  // Oldest first. The last host no longer confirms its recipient, so its listing must not take a slot in the trim.
+  const routes = ["https://a.example.com/oldest", "https://b.example.com/older", "https://b.example.com/newest", "https://c.example.com/revoked"];
+  for (const url of routes) {
+    const quote = req(listingAccount.address);
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    assert.equal((await catalog.recordVerified(await signListing(p, quote), quote, addr(9), client)).status, "success");
+  }
+  catalog.flush();
+  const stored = JSON.parse(readFileSync(path, "utf8")) as Record<string, { resource?: string; lastUpdated: string }>;
+  for (const value of Object.values(stored)) {
+    if (value.resource) value.lastUpdated = new Date(Date.now() - 60_000 * (routes.length - routes.indexOf(value.resource))).toISOString();
+  }
+  writeFileSync(path, JSON.stringify(stored));
+  // Each host alone is within the quota of two; the domain is not.
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  const migrated = new Catalog(path);
+  migrated.requireOriginControl(new OriginVerifier(Date.now, async (origin) =>
+    new Set([(origin === "https://c.example.com" ? merchant : listingAccount.address).toLowerCase()])));
+  await migrated.refreshOriginProofs();
+  migrated.flush();
+  assert.deepEqual(migrated.list({}).items.map((entry) => entry.resource), [routes[2], routes[1]]);
+});
+
+test("a migrated domain still over its quota admits a new listing only when every slot it needs is stale", async (t) => {
+  const previous = CATALOG_LIMITS.maxEntriesPerDomain;
+  t.after(() => { CATALOG_LIMITS.maxEntriesPerDomain = previous; });
+  const dir = mkdtempSync(join(tmpdir(), "x402-domain-quota-partial-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const catalog = new Catalog(path);
+  const client = { request: async () => "0x" } as never;
+  const sale = async (target: Catalog, url: string) => {
+    const quote = req(listingAccount.address);
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return target.recordVerified(await signListing(p, quote), quote, addr(9), client);
+  };
+  for (const url of ["https://a.example.com/active", "https://b.example.com/stale"]) assert.equal((await sale(catalog, url)).status, "success");
+  catalog.flush();
+  const stored = JSON.parse(readFileSync(path, "utf8")) as Record<string, { resource?: string; lastUpdated: string }>;
+  for (const value of Object.values(stored)) {
+    if (value.resource?.endsWith("/stale")) value.lastUpdated = new Date(Date.now() - CATALOG_LIMITS.staleMs - 60_000).toISOString();
+  }
+  writeFileSync(path, JSON.stringify(stored));
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  const migrated = new Catalog(path);
+  // The second host cannot be checked yet, so the trim has not run and the domain holds two listings for one slot.
+  migrated.requireOriginControl(new OriginVerifier(Date.now, async (origin) =>
+    origin === "https://b.example.com" ? undefined : new Set([listingAccount.address.toLowerCase()])));
+  await migrated.refreshOriginProofs();
+  assert.equal((await sale(migrated, "https://a.example.com/new")).rejectedReason, "no room for this domain");
+  migrated.flush();
+  assert.deepEqual(migrated.list({}).items.map((entry) => entry.resource), ["https://a.example.com/active"]);
+});
+
+test("a migrated domain over its quota frees every stale slot a new listing needs and comes down to its quota", async (t) => {
+  const previous = CATALOG_LIMITS.maxEntriesPerDomain;
+  t.after(() => { CATALOG_LIMITS.maxEntriesPerDomain = previous; });
+  const dir = mkdtempSync(join(tmpdir(), "x402-domain-quota-stale-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const catalog = new Catalog(path);
+  const client = { request: async () => "0x" } as never;
+  const sale = async (target: Catalog, url: string) => {
+    const quote = req(listingAccount.address);
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return target.recordVerified(await signListing(p, quote), quote, addr(9), client);
+  };
+  for (const url of ["https://a.example.com/old", "https://b.example.com/one", "https://b.example.com/two"]) {
+    assert.equal((await sale(catalog, url)).status, "success");
+  }
+  catalog.flush();
+  type Saved = Record<string, { resource?: string; lastUpdated: string }>;
+  const stored = JSON.parse(readFileSync(path, "utf8")) as Saved;
+  for (const value of Object.values(stored)) {
+    if (value.resource) value.lastUpdated = new Date(Date.now() - CATALOG_LIMITS.staleMs - 60_000).toISOString();
+  }
+  writeFileSync(path, JSON.stringify(stored));
+  CATALOG_LIMITS.maxEntriesPerDomain = 1;
+  const migrated = new Catalog(path);
+  // The second host cannot be checked, so the domain holds three stale listings for one slot.
+  migrated.requireOriginControl(new OriginVerifier(Date.now, async (origin) =>
+    origin === "https://b.example.com" ? undefined : new Set([listingAccount.address.toLowerCase()])));
+  await migrated.refreshOriginProofs();
+  assert.equal((await sale(migrated, "https://a.example.com/new")).status, "success");
+  migrated.flush();
+  const saved = JSON.parse(readFileSync(path, "utf8")) as Saved;
+  assert.deepEqual(Object.values(saved).flatMap((value) => value.resource ? [value.resource] : []), ["https://a.example.com/new"]);
+});
+
+test("one party's subdomains and free hosted sites share a domain quota, so they cannot fill the catalog", async (t) => {
+  const previous = { ...CATALOG_LIMITS };
+  t.after(() => Object.assign(CATALOG_LIMITS, previous));
+  CATALOG_LIMITS.maxEntries = 5;
+  CATALOG_LIMITS.maxEntriesPerDomain = 2;
+  CATALOG_LIMITS.maxEntriesPerPayTo = 2;
+  const catalog = new Catalog();
+  catalog.requireOriginControl(new OriginVerifier(Date.now, async () =>
+    new Set([listingAccount.address.toLowerCase(), merchant.toLowerCase(), addr(70), addr(72), addr(73), addr(74)])));
+  const client = contractAccount(() => "0x1626ba7e");
+  // Self-payments: the squatter pays only gas.
+  const sale = async (url: string, payTo: string, payer = payTo) => {
+    const quote = req(payTo as Address);
+    const p = payload(url, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote, payTo as Address), quote, payer, client);
+  };
+  assert.equal((await sale("https://s1.attacker.example/a", listingAccount.address)).status, "success");
+  assert.equal((await sale("https://s1.attacker.example/b", listingAccount.address)).status, "success");
+  assert.equal((await sale("https://s2.attacker.example/a", merchant)).rejectedReason, "no room for this domain");
+  assert.equal((await sale("https://-1.attacker.example/a", merchant)).rejectedReason, "no room for this domain");
+  // Free sites of one hosting service count as one domain too.
+  assert.equal((await sale("https://site-a.pages.dev/a", addr(72))).status, "success");
+  assert.equal((await sale("https://site-b.pages.dev/a", addr(73))).status, "success");
+  assert.equal((await sale("https://site-c.pages.dev/a", addr(74))).rejectedReason, "no room for this domain");
+  assert.equal((await sale("https://shop.example.org/item", addr(70), addr(71))).status, "success");
+  assert.equal(catalog.list({}).pagination.total, 5);
+});
+
+test("origin control also requires merchant signatures", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-origin-control-signatures-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const unsigned = new Catalog(path);
+  const url = "https://api.example.com/unsigned";
+  assert.equal(unsigned.record(payload(url) as PaymentPayload, req(), new Date(), addr(5)).status, "success");
+  unsigned.flush();
+  const catalog = new Catalog(path);
+  catalog.requireOriginControl(new OriginVerifier(Date.now, async () => new Set([merchant.toLowerCase()])));
+  await catalog.refreshOriginProofs();
+  catalog.flush();
+  // The origin confirms the recipient, but a listing saved without its signature is gone, and the saved catalog
+  // requires signatures even where origins are not checked.
+  assert.equal(catalog.list({}).pagination.total, 0);
+  assert.equal(new Catalog(path).record(payload(url) as PaymentPayload, req(), new Date(), addr(5)).rejectedReason, "merchant authorization is required");
+});
+
+test("a merchant-signed catalog over its limit keeps its most recently paid entries on load", async (t) => {
+  const previous = CATALOG_LIMITS.maxEntries;
+  t.after(() => { CATALOG_LIMITS.maxEntries = previous; });
+  const dir = mkdtempSync(join(tmpdir(), "x402-signed-catalog-limit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const catalog = new Catalog(path);
+  const client = { request: async () => "0x" } as never;
+  const sale = async (route: string, payer: string) => {
+    const quote = req(listingAccount.address);
+    const p = payload(`https://api.example.com/${route}`, bazaar(), quote.payTo) as PaymentPayload;
+    return catalog.recordVerified(await signListing(p, quote), quote, payer, client);
+  };
+  // The oldest route has the most payers, so a trim by payer count would keep it.
+  for (const payer of [addr(80), addr(81), addr(82)]) assert.equal((await sale("popular", payer)).status, "success");
+  assert.equal((await sale("middle", addr(83))).status, "success");
+  assert.equal((await sale("newest", addr(84))).status, "success");
+  catalog.flush();
+  const stored = JSON.parse(readFileSync(path, "utf8")) as Record<string, { resource?: string; lastUpdated: string }>;
+  const age = { popular: 120_000, middle: 60_000, newest: 0 };
+  for (const value of Object.values(stored)) {
+    const route = value.resource && new URL(value.resource).pathname.slice(1);
+    if (route && route in age) value.lastUpdated = new Date(Date.now() - age[route as keyof typeof age]).toISOString();
+  }
+  writeFileSync(path, JSON.stringify(stored));
+  CATALOG_LIMITS.maxEntries = 2;
+  const reopened = new Catalog(path);
+  assert.deepEqual(reopened.list({}).items.map(({ resource }) => new URL(resource).pathname), ["/newest", "/middle"]);
 });
 
 /** A valid document for this network but for one byte that is not UTF-8, in a field the check does not read. */

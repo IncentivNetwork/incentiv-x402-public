@@ -3,7 +3,7 @@ import { mkdir, open, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { NETWORK, SCHEME } from "../constants.js";
 import { isSafePublicHttpsUrl } from "./public-url.js";
-import { ORIGIN_SWEEP_INTERVAL_MS, OriginVerifier, originEndpoint, originOf } from "./origin-verifier.js";
+import { ORIGIN_SWEEP_INTERVAL_MS, OriginVerifier, domainOf, originEndpoint, originOf } from "./origin-verifier.js";
 import { logMessage, logToStderr } from "../decode.js";
 import { SettleDeadlineError, withDeadline } from "../userop.js";
 import { encodePaymentRequiredHeader } from "@x402/core/http";
@@ -46,10 +46,15 @@ const MAX_LIMIT = 100;
  * (`recordVerified`), so a payer chooses only which of the merchant's signed listings to pay for; a standalone
  * catalog (`record`) takes them from whoever pays. Listings stay untrusted; clients pay what the live 402 asks.
  *
- * Self-payments (payer is payTo) never add strength. When a payTo or the catalog is full, a new entry takes the
- * place of the weakest one only if it is stronger, or if the weakest has not been paid for `staleMs`; a tie keeps
- * the incumbent. A refused entry's strength is remembered for `staleMs`, saved with the catalog, so a real route
- * keeps gaining strength from each customer until it gets in.
+ * Self-payments (payer is payTo) never add strength. When a payTo is full, a new entry takes the place of one of
+ * its entries not paid for `staleMs`, the least recently paid, or else of its weakest entry if it is stronger; a tie
+ * keeps the incumbent. A refused entry's strength is remembered for `staleMs`, saved with the catalog, so a real
+ * route keeps gaining strength from each customer until it gets in.
+ *
+ * With origin control on, as in the facilitator, a domain (`domainOf`) holds at most `maxEntriesPerDomain` entries
+ * across its hosts and recipients. A replacement at the payTo limit also frees its slots under the domain and
+ * catalog limits. A slot still needed under either goes to a new entry only once the least recently paid entry
+ * there has not been paid for `staleMs`, whatever its strength.
  *
  * An entry's details (description, schema, listed price) can differ between payments, as a merchant changes its
  * declaration or a route's price varies, so each version is scored by the USDC recently paid for it (halving
@@ -61,15 +66,18 @@ const MAX_LIMIT = 100;
  * - Within a payTo, strength is the USDC paid to that payTo for the entry, with no cap. Pushing out a merchant's
  *   routes costs more than they earn, and that money goes to the merchant; a new route gets in once it has earned
  *   more than the weakest listing.
- * - Across the catalog, strength is the payer count: each payer adds one per payment, up to `maxPaymentsPerPayer`,
- *   for at most `maxPayersTracked` payers (128 at most). Money cannot be used here, because payments between
- *   addresses one party controls cost that party nothing.
+ * - Across a catalog without origin control, strength is the payer count: each payer adds one per payment, up to
+ *   `maxPaymentsPerPayer`, for at most `maxPayersTracked` payers (128 at most). Money cannot be used here, because
+ *   payments between addresses one party controls cost that party nothing. With origin control the domain quota
+ *   takes this ranking's place: a party cannot add domains for free as it can add addresses.
  */
 export const CATALOG_LIMITS = {
   /** Entries kept in total. */
   maxEntries: 2_000,
   /** Entries per receiving address. */
   maxEntriesPerPayTo: 50,
+  /** Entries per domain (`domainOf`) once origins are verified, shared by all its hosts and recipients. */
+  maxEntriesPerDomain: 50,
   /** An entry not paid for this long is dropped. */
   maxAgeMs: 30 * 24 * 60 * 60 * 1000,
   /** An entry not paid for this long can be replaced by any new entry when there is no room. */
@@ -78,7 +86,7 @@ export const CATALOG_LIMITS = {
   maxPayersTracked: 32,
   /** Payments by one payer that add to an entry's strength. */
   maxPaymentsPerPayer: 4,
-  /** Refused entries whose payers are remembered; the least recently paid is forgotten first. */
+  /** Refused entries whose strength is remembered in all; `trimPending` says which is forgotten first. */
   maxPendingKeys: 2_000,
   /** Other versions of a listing kept per entry while they compete with the one served. */
   maxAlternatives: 2,
@@ -108,7 +116,7 @@ export class QueryTooLongError extends Error {}
 
 /** Payments counted per payer address (lowercased), each count at most CATALOG_LIMITS.maxPaymentsPerPayer. */
 type Payers = Map<string, number>;
-/** How an entry is ranked: by USDC paid (within one payTo) or by payer count (across the catalog). */
+/** How an entry is ranked: by USDC paid (within one payTo) or by payer count (across a catalog without origin control). */
 type Measure = "paid" | "payers";
 /** A version of an entry's details and its score: USDC paid for it, decayed from `at`. */
 interface Version {
@@ -122,7 +130,18 @@ interface Alternative extends Version {
   schemesPaid: SchemesPaid;
 }
 type WaitingVersion = Version & { entry: DiscoveryEntry };
-type WaitingEntry = { payTo: string; payers: Payers; paid: bigint; lastPaid: number; versions: WaitingVersion[] };
+/**
+ * A refused entry's strength. `domain` is the resource's `domainOf`, kept in memory only. `confirmed` says its host has
+ * confirmed its payTo, and is saved with it, so the entry counts toward its domain's limit across restarts.
+ */
+type WaitingEntry = { payTo: string; domain: string; confirmed: boolean; payers: Payers; paid: bigint; lastPaid: number; versions: WaitingVersion[] };
+/** A payment whose listing is being checked. */
+type ListingCheck = object;
+/**
+ * What a route had earned when a trim or a replacement forgot it, as a waiting entry, and when it would expire, held
+ * while the payments for it that were being checked then (`awaiting`) are still checked.
+ */
+type Forgotten = { row: WaitingEntry; expiresAt: number; awaiting: Set<ListingCheck> };
 type StoredVersion = Omit<WaitingVersion, "fingerprint"> & { schemesPaid?: Record<string, number> };
 type Stored = DiscoveryEntry & {
   payers?: unknown; payments?: unknown; paid?: unknown; score?: unknown; scoreAt?: unknown; schemesPaid?: unknown;
@@ -281,7 +300,7 @@ export class Catalog {
   private readonly entries = new Map<string, DiscoveryEntry>();
   /** Lowercased search text per entry, built once when the entry is stored. */
   private readonly haystacks = new Map<string, string>();
-  /** Payers seen per entry: its strength across the catalog. */
+  /** Payers seen per entry: its strength across a catalog without origin control. */
   private readonly payers = new Map<string, Payers>();
   /** USDC (atomic units) paid for each entry by payers other than its payTo: its strength within the payTo. */
   private readonly paid = new Map<string, bigint>();
@@ -290,6 +309,10 @@ export class Catalog {
    * maxAlternatives + 1), so the version that earns the entry its place starts with what it was paid while waiting.
    */
   private readonly pending = new Map<string, WaitingEntry>();
+  /** The payments whose listing is being checked, by route. */
+  private readonly checking = new Map<string, Set<ListingCheck>>();
+  /** Routes forgotten while payments for them were being checked, held until those are checked: see `forget`. */
+  private readonly forgotten = new Map<string, Forgotten>();
   /** The score of each entry's served version. */
   private readonly served = new Map<string, Version>();
   /** Other versions competing to be served, per entry. */
@@ -403,7 +426,11 @@ export class Catalog {
       keys.push(k);
     }
     for (const keys of byPayTo.values()) this.keepStrongest(keys, CATALOG_LIMITS.maxEntriesPerPayTo, "paid");
-    this.keepStrongest([...this.entries.keys()], CATALOG_LIMITS.maxEntries, "payers");
+    if (this.merchantVerified) {
+      this.keepRecent([...this.entries.keys()], CATALOG_LIMITS.maxEntries);
+    } else {
+      this.keepStrongest([...this.entries.keys()], CATALOG_LIMITS.maxEntries, "payers");
+    }
     const pendingAdjusted = this.loadPending(pending, now);
     if (rewritten || pendingAdjusted || this.entries.size !== loaded.length) {
       this.generation++;
@@ -425,8 +452,13 @@ export class Catalog {
     this.changed();
   }
 
+  /**
+   * Lists an entry only while its origin confirms its payTo, and caps entries per domain. Merchant signatures become
+   * required as well, so entries saved before them are cleared and `record` refuses unsigned listings.
+   */
   requireOriginControl(verifier = new OriginVerifier()) {
     if (this.originVerifier) return;
+    this.requireMerchantAuthorization();
     this.originVerifier = verifier;
     // Each answer an origin gives applies once, when it comes, whoever waited for it: a payment that a cached answer
     // confirms has nothing to remove.
@@ -472,18 +504,52 @@ export class Catalog {
   }
 
   private removeUnconfirmed(origin: string, confirmed: ReadonlySet<string>) {
-    let removed = false;
+    let changed = false;
+    const domain = domainOf(origin);
+    const eligible: string[] = [];
     for (const [key, entry] of this.entries) {
-      if (originOf(entry.resource) !== origin || confirmed.has(entry.accepts[0]!.payTo.toLowerCase())) continue;
-      this.remove(key);
-      removed = true;
+      const entryOrigin = originOf(entry.resource);
+      const payTo = entry.accepts[0]!.payTo;
+      if (entryOrigin === origin) {
+        if (confirmed.has(payTo.toLowerCase())) {
+          eligible.push(key);
+        } else {
+          this.remove(key);
+          changed = true;
+        }
+      } else if (domainOf(entry.resource) === domain && this.originVerifier?.confirms(entryOrigin, payTo)) {
+        // The domain's other hosts count toward its quota once their own origin has confirmed them.
+        eligible.push(key);
+      }
     }
+    if (eligible.length > CATALOG_LIMITS.maxEntriesPerDomain) {
+      this.keepRecent(eligible, CATALOG_LIMITS.maxEntriesPerDomain);
+      changed = true;
+    }
+    // Waiting routes count toward the domain's limit once their host has confirmed them, as in `trimPending`. Routes
+    // saved before the limit carry no confirmation, so they are trimmed only after this check's denials, and never
+    // for routes whose host has not answered yet.
+    const waiting: string[] = [];
     for (const [key, row] of this.pending) {
-      if (originOf(row.versions[0]!.entry.resource) !== origin || confirmed.has(row.payTo)) continue;
-      this.pending.delete(key);
-      removed = true;
+      if (originOf(row.versions[0]!.entry.resource) === origin) {
+        if (confirmed.has(row.payTo)) {
+          // A new confirmation is saved, so the route still counts after a restart.
+          if (!row.confirmed) changed = true;
+          row.confirmed = true;
+          waiting.push(key);
+        } else {
+          this.pending.delete(key);
+          changed = true;
+        }
+      } else if (row.domain === domain && row.confirmed) {
+        waiting.push(key);
+      }
     }
-    if (removed) this.changed();
+    while (waiting.length > CATALOG_LIMITS.maxEntriesPerDomain) {
+      waiting.splice(waiting.indexOf(this.forgetLeastPaid(waiting)), 1);
+      changed = true;
+    }
+    if (changed) this.changed();
   }
 
   /**
@@ -491,11 +557,12 @@ export class Catalog {
    * facilitator requires both, so its sales go through recordVerified, which checks them.
    */
   record(payload: PaymentPayload, requirements: PaymentRequirements, now = new Date(this.clock()), payer?: string): RecordStatus {
-    if (this.merchantVerified) return rejected("merchant authorization is required");
-    // A listing recorded here would take a place, and could push another out, before its origin confirms it.
+    // A listing recorded here would take a place, and could push another out, before its origin confirms it. Origin
+    // control requires merchant authorization too, so this reason is checked first.
     if (this.originVerifier) {
       return rejected("the resource origin must confirm the payment recipient", "only recordVerified checks origins");
     }
+    if (this.merchantVerified) return rejected("merchant authorization is required");
     const listing = prepareListing(payload, requirements, now);
     return "status" in listing ? listing : this.recordListing(listing, now, payer);
   }
@@ -533,39 +600,51 @@ export class Catalog {
     const signature = declaration?.info?.signatures?.[digest];
     if (signature === undefined) return invalid("no signature for this listing: other details, or another normalization");
     if (!isListingSignature(signature)) return invalid("the signature is not hex bytes of at most 2,048");
-    if (!(await verifyMerchantListing(client, data, digest, signature, timeLeft))) {
-      return invalid("the signature is not the payTo's, or could not be checked in time");
-    }
-    if (this.originVerifier) {
-      const origin = originOf(listing.entry.resource);
-      if (!originEndpoint(origin)) {
-        return rejected("the resource origin must confirm the payment recipient",
-          "the origin can never be checked: it has a port, a hostname ending in a dot or a non-public IP literal");
+    // The payment is final before these checks begin, so a trim or a replacement that forgets its route while they run
+    // holds what the route had earned until they end: see `forget`.
+    const check: ListingCheck = {};
+    const checks = this.checking.get(listing.key) ?? new Set<ListingCheck>();
+    this.checking.set(listing.key, checks.add(check));
+    try {
+      if (!(await verifyMerchantListing(client, data, digest, signature, timeLeft))) {
+        return invalid("the signature is not the payTo's, or could not be checked in time");
       }
-      // The origin's answer applies when it comes. A check still running at the deadline goes on, and a denial
-      // it brings later still removes the listings it denies; only this listing is refused now.
-      const checked = this.originVerifier.check(origin, false, requirements.payTo);
-      // As with the signature, an answer that comes with no time left is late, even if it beat the timer.
-      const confirmed = await withDeadline(checked, timeLeft())
-        .then((answer) => (timeLeft() > 0 ? answer : null), () => null);
-      if (!confirmed?.has(requirements.payTo.toLowerCase())) {
-        return rejected("the resource origin must confirm the payment recipient", confirmed
-          ? "the origin denies payTo: /.well-known/x402 answers 404 or 410, or does not list it"
-          : confirmed === null
-            ? "the origin check did not finish in time"
-            : "the origin could not be checked: DNS, TLS, an answer other than a 200 JSON document in the expected form, "
-              + "or no free check slot");
+      if (this.originVerifier) {
+        const origin = originOf(listing.entry.resource);
+        if (!originEndpoint(origin)) {
+          return rejected("the resource origin must confirm the payment recipient",
+            "the origin can never be checked: it has a port, a hostname ending in a dot or a non-public IP literal");
+        }
+        // The origin's answer applies when it comes. A check still running at the deadline goes on, and a denial
+        // it brings later still removes the listings it denies; only this listing is refused now.
+        const checked = this.originVerifier.check(origin, false, requirements.payTo);
+        // As with the signature, an answer that comes with no time left is late, even if it beat the timer.
+        const confirmed = await withDeadline(checked, timeLeft())
+          .then((answer) => (timeLeft() > 0 ? answer : null), () => null);
+        if (!confirmed?.has(requirements.payTo.toLowerCase())) {
+          return rejected("the resource origin must confirm the payment recipient", confirmed
+            ? "the origin denies payTo: /.well-known/x402 answers 404 or 410, or does not list it"
+            : confirmed === null
+              ? "the origin check did not finish in time"
+              : "the origin could not be checked: DNS, TLS, an answer other than a 200 JSON document in the expected form, "
+                + "or no free check slot");
+        }
       }
+      const recordedAt = new Date(this.clock());
+      if (expiresAt <= Math.floor(recordedAt.getTime() / 1000)) return invalid("the listing proof expired during the check");
+      this.requireMerchantAuthorization();
+      // The signature covers payTo and asset in any casing, so they are served checksummed: what is served is
+      // then exactly what the merchant signed.
+      const [quote] = listing.entry.accepts;
+      listing.entry.accepts = [{ ...quote!, payTo: data.message.payTo, asset: getAddress(quote!.asset.toLowerCase()) }];
+      listing.entry.lastUpdated = recordedAt.toISOString();
+      return this.recordListing(listing, recordedAt, payer);
+    } finally {
+      checks.delete(check);
+      if (!checks.size) this.checking.delete(listing.key);
+      const held = this.forgotten.get(listing.key);
+      if (held?.awaiting.delete(check) && !held.awaiting.size) this.forgotten.delete(listing.key);
     }
-    const recordedAt = new Date(this.clock());
-    if (expiresAt <= Math.floor(recordedAt.getTime() / 1000)) return invalid("the listing proof expired during the check");
-    this.requireMerchantAuthorization();
-    // The signature covers payTo and asset in any casing, so they are served checksummed: what is served is
-    // then exactly what the merchant signed.
-    const [quote] = listing.entry.accepts;
-    listing.entry.accepts = [{ ...quote!, payTo: data.message.payTo, asset: getAddress(quote!.asset.toLowerCase()) }];
-    listing.entry.lastUpdated = recordedAt.toISOString();
-    return this.recordListing(listing, recordedAt, payer);
   }
 
   private recordListing({ key, entry }: PreparedListing, now: Date, payer?: string): RecordStatus {
@@ -577,7 +656,13 @@ export class Catalog {
     // Expired entries go first, so they never take the place of a live one, and an expired entry for this key
     // starts again from nothing.
     this.expire(now.getTime());
-    const waiting = this.entries.has(key) ? undefined : this.pending.get(key);
+    // A route forgotten while payments for it were checked, such as by the trim this payment's own origin answer brings
+    // while the domain is over its limit, is held until they are checked (see `forget`), and the limits decide again
+    // with this payment counted. A route that would have expired since starts again from nothing. A listed or waiting
+    // route holds nothing more: the payment that brought it back took what was held.
+    const held = this.forgotten.get(key);
+    const earlier = held && held.expiresAt >= now.getTime() ? held.row : undefined;
+    const waiting = this.entries.has(key) ? undefined : this.pending.get(key) ?? earlier;
     const before = this.entries.has(key) ? { payers: this.payers.get(key), paid: this.paid.get(key) } : waiting;
     const fp = fingerprint(entry, this.merchantVerified);
     const payers = addPayer(before?.payers ?? new Map(), who);
@@ -590,25 +675,22 @@ export class Catalog {
       const earnedSoFar = waiting.versions.find((v) => v.fingerprint === fp);
       const mine = (earnedSoFar ? this.decayed(earnedSoFar, t) : 0) + Number(amount);
       if (waiting.versions.some((v) => v.fingerprint !== fp && this.decayed(v, t) > mine)) {
-        this.remember(key, payTo, payers, paid, t, entry, fp, Number(amount));
+        this.remember(key, waiting, payTo, payers, paid, t, entry, fp, Number(amount));
         return rejected("another version of this listing has more recent payments");
       }
     }
     if (!this.entries.has(key)) {
-      const samePayTo: string[] = [];
-      for (const [k, e] of this.entries) if (e.accepts[0]?.payTo.toLowerCase() === payTo) samePayTo.push(k);
-      if (samePayTo.length >= CATALOG_LIMITS.maxEntriesPerPayTo && !this.makeRoom(samePayTo, paid, "paid", now.getTime())) {
-        if (who) this.remember(key, payTo, payers, paid, now.getTime(), entry, fp, Number(amount));
-        return rejected("no room for this payTo");
-      }
-      if (this.entries.size >= CATALOG_LIMITS.maxEntries && !this.makeRoom([...this.entries.keys()], BigInt(strengthOf(payers)), "payers", now.getTime())) {
-        // A refusal that adds no strength (a self-payment) leaves nothing to remember, so it cannot crowd out
-        // what real routes have earned while they wait.
-        if (who) this.remember(key, payTo, payers, paid, now.getTime(), entry, fp, Number(amount));
-        return rejected("no room in the catalog");
+      const failure = this.admit(entry, payTo, payers, paid, now.getTime());
+      if (failure) {
+        // Credit is kept whichever limit refused the entry, so the order of its payments does not change what it
+        // earns. A refusal that adds no strength (a self-payment) leaves nothing to remember, so it cannot crowd
+        // out what real routes have earned while they wait.
+        if (who) this.remember(key, waiting, payTo, payers, paid, now.getTime(), entry, fp, Number(amount));
+        return rejected(failure);
       }
     }
     this.pending.delete(key);
+    this.forgotten.delete(key);
     // A version paid for while the entry waited for room keeps what it earned.
     const earned = waiting?.versions.find((v) => v.fingerprint === fp);
     const { shown, served } = this.choose(key, entry, Number(amount), now.getTime(), earned ? this.decayed(earned, now.getTime()) : 0);
@@ -619,6 +701,47 @@ export class Catalog {
     this.changed();
     if (!served) return rejected("another version of this listing has more recent payments");
     return { status: "success" };
+  }
+
+  private admit(entry: DiscoveryEntry, payTo: string, payers: Payers, paid: bigint, now: number) {
+    const keys = [...this.entries.keys()];
+    const samePayTo = keys.filter((key) => this.entries.get(key)!.accepts[0]!.payTo.toLowerCase() === payTo);
+    const cutoff = new Date(now - CATALOG_LIMITS.staleMs).toISOString();
+    const victims = new Set<string>();
+    const domain = this.originVerifier && domainOf(entry.resource);
+    const sameDomain = domain ? keys.filter((key) => domainOf(this.entries.get(key)!.resource) === domain) : [];
+    const domainFull = sameDomain.length >= CATALOG_LIMITS.maxEntriesPerDomain;
+
+    if (samePayTo.length >= CATALOG_LIMITS.maxEntriesPerPayTo) {
+      // The recipient's stale routes can go at any strength, and its weakest route once this one is paid more.
+      // The least recently paid of them goes, one on a full domain first, since that frees the domain's slot too.
+      const weakest = this.weakest(samePayTo, "paid")!;
+      const replaceable = samePayTo.filter((key) => this.stale(key, cutoff) || (key === weakest && paid > this.measure(key, "paid")));
+      const onDomain = new Set(sameDomain);
+      const replacement = (domainFull ? this.oldest(replaceable.filter((key) => onDomain.has(key))) : undefined) ?? this.oldest(replaceable);
+      if (replacement === undefined) return "no room for this payTo";
+      victims.add(replacement);
+    }
+
+    // A catalog saved before the domain quota existed can be over it until its hosts are checked, so each limit
+    // frees every slot it still needs after the replacements already chosen, or refuses.
+    if (domainFull && !this.takeStale(sameDomain, CATALOG_LIMITS.maxEntriesPerDomain, cutoff, victims)) return "no room for this domain";
+
+    if (this.entries.size - victims.size >= CATALOG_LIMITS.maxEntries) {
+      if (this.originVerifier) {
+        if (!this.takeStale(keys, CATALOG_LIMITS.maxEntries, cutoff, victims)) return "no room in the catalog";
+      } else {
+        const weakest = this.weakest(keys, "payers")!;
+        if (BigInt(strengthOf(payers)) <= this.measure(weakest, "payers") && !this.stale(weakest, cutoff)) {
+          return "no room in the catalog";
+        }
+        victims.add(weakest);
+      }
+    }
+
+    // A refusal at any limit leaves all incumbents in place.
+    for (const key of victims) this.forget(key);
+    return undefined;
   }
 
   private decayed(v: Version, now: number): number {
@@ -672,14 +795,9 @@ export class Catalog {
     else this.alternatives.delete(key);
   }
 
-  /**
-   * Keep a refused entry's strength. A payTo keeps at most maxEntriesPerPayTo of them, its least paid forgotten
-   * first, so junk refused at a merchant's payTo cannot push out a real route that has earned more. When the
-   * total is over maxPendingKeys, the payTo with the most remembered entries loses its least recently paid one,
-   * so flooding from other payTos costs those payTos their own entries first.
-   */
-  private remember(key: string, payTo: string, payers: Payers, paid: bigint, now: number, entry: DiscoveryEntry, fp: string, amount: number) {
-    const versions = this.pending.get(key)?.versions ?? [];
+  /** Keep a refused entry's strength, with the versions it had `waiting`, within the limits `trimPending` keeps. */
+  private remember(key: string, waiting: WaitingEntry | undefined, payTo: string, payers: Payers, paid: bigint, now: number, entry: DiscoveryEntry, fp: string, amount: number) {
+    const versions = waiting?.versions ?? [];
     let mine = versions.find((v) => v.fingerprint === fp);
     if (!mine) versions.push((mine = { fingerprint: fp, score: 0, at: now, entry }));
     mine.score = this.decayed(mine, now) + amount;
@@ -688,38 +806,92 @@ export class Catalog {
     versions.sort((a, b) => this.decayed(b, now) - this.decayed(a, now));
     versions.length = Math.min(versions.length, CATALOG_LIMITS.maxAlternatives + 1);
     this.pending.delete(key);
-    this.pending.set(key, { payTo, payers, paid, lastPaid: now, versions });
-    this.trimPending(payTo);
+    this.forgotten.delete(key);
+    // With origin control a sale is recorded only once the origin has confirmed its payTo.
+    const row = { payTo, domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers, paid, lastPaid: now, versions };
+    this.pending.set(key, row);
+    this.trimPending(key);
     this.changed();
   }
 
-  private trimPending(payTo: string) {
-    const byPayTo = new Map<string, string[]>();
-    for (const [k, p] of this.pending) {
-      let keys = byPayTo.get(p.payTo);
-      if (!keys) byPayTo.set(p.payTo, (keys = []));
-      keys.push(k); // in insertion order: least recently paid first
+  /**
+   * Bring the remembered entries back within their limits once `key` has been added: at most maxEntriesPerPayTo per
+   * payTo, with origin control at most maxEntriesPerDomain per domain, and maxPendingKeys in all. One entry is
+   * forgotten, the least paid (the least recently paid among equals) of those whose removal brings every exceeded
+   * limit back: entries of the new one's payTo and domain, and over the total only those of the parties with the
+   * most entries (domains with origin control, since addresses cost nothing; payTos without). The new entry is always
+   * one of them, so a refusal never pushes out an entry paid more than it, and one limit's choice never costs an
+   * entry that another limit then forgets as well.
+   *
+   * The domain limit counts only entries whose host has confirmed them, as the host checks do, so entries saved
+   * before the limit are not trimmed before their host answers. A confirmed entry keeps counting when its host stops
+   * answering, and after a restart: a proof lasts an hour and an entry a week, so a domain could otherwise take turns
+   * between its hosts.
+   */
+  private trimPending(key: string) {
+    const row = this.pending.get(key)!;
+    let samePayTo = 0;
+    let sameDomain = 0;
+    for (const other of this.pending.values()) {
+      if (other.payTo === row.payTo) samePayTo++;
+      if (other.domain === row.domain && other.confirmed) sameDomain++;
     }
-    const own = byPayTo.get(payTo)!;
-    if (own.length > CATALOG_LIMITS.maxEntriesPerPayTo) {
-      let weakest = own[0]!;
-      for (const k of own) if (this.pending.get(k)!.paid < this.pending.get(weakest)!.paid) weakest = k;
-      this.pending.delete(weakest);
-      own.splice(own.indexOf(weakest), 1);
+    const exceeded: ((other: WaitingEntry) => boolean)[] = [];
+    if (samePayTo > CATALOG_LIMITS.maxEntriesPerPayTo) exceeded.push((other) => other.payTo === row.payTo);
+    if (this.originVerifier && sameDomain > CATALOG_LIMITS.maxEntriesPerDomain) {
+      exceeded.push((other) => other.domain === row.domain && other.confirmed);
     }
     if (this.pending.size > CATALOG_LIMITS.maxPendingKeys) {
-      // The payTos with the most remembered entries give one up: the least paid among them, the least recently
-      // paid among equals. When every payTo has one, that is the least paid overall, never simply the oldest, so
-      // cheap entries cannot push out a route that has earned more.
-      let most = 0;
-      for (const keys of byPayTo.values()) most = Math.max(most, keys.length);
-      let victim: string | undefined;
-      for (const keys of byPayTo.values()) {
-        if (keys.length !== most) continue;
-        for (const k of keys) if (victim === undefined || this.pending.get(k)!.paid < this.pending.get(victim)!.paid) victim = k;
-      }
-      this.pending.delete(victim!);
+      const party = (other: WaitingEntry) => this.originVerifier ? other.domain : other.payTo;
+      const counts = new Map<string, number>();
+      for (const other of this.pending.values()) counts.set(party(other), (counts.get(party(other)) ?? 0) + 1);
+      const most = Math.max(...counts.values());
+      exceeded.push((other) => other === row || counts.get(party(other)) === most);
     }
+    if (exceeded.length) this.forgetLeastPaid(this.pendingKeys((other) => exceeded.every((within) => within(other))));
+  }
+
+  /** Keys of the remembered entries that match, in insertion order: least recently paid first. */
+  private pendingKeys(match: (row: WaitingEntry) => boolean) {
+    const keys: string[] = [];
+    for (const [key, row] of this.pending) if (match(row)) keys.push(key);
+    return keys;
+  }
+
+  /** Forget the least paid of `keys`, the first of them among equals, and return its key. */
+  private forgetLeastPaid(keys: string[]) {
+    let victim = keys[0]!;
+    for (const key of keys) if (this.pending.get(key)!.paid < this.pending.get(victim)!.paid) victim = key;
+    this.forget(victim);
+    return victim;
+  }
+
+  /**
+   * Forget a listed or waiting route for a trim or a replacement. Payments for it whose listings are being checked were
+   * made before and not counted, so a copy of what the route had earned is held until they are checked. The first
+   * payment recorded for the route while it is held, one of them or a later one, takes it back with whatever it adds,
+   * so it counts once. What was earned before merchant signatures were required is cleared when they become required,
+   * so it is never held.
+   */
+  private forget(key: string) {
+    const checks = this.merchantVerified ? this.checking.get(key) : undefined;
+    const standing = checks && this.standing(key);
+    if (standing) this.forgotten.set(key, { ...standing, awaiting: new Set(checks) });
+    if (this.entries.has(key)) this.remove(key);
+    else this.pending.delete(key);
+  }
+
+  /** A copy of a listed or waiting route's strength and versions, as a waiting entry, and when the route expires. */
+  private standing(key: string): Omit<Forgotten, "awaiting"> | undefined {
+    const row = this.pending.get(key);
+    if (row) return { row: { ...row, versions: row.versions.map((v) => ({ ...v })) }, expiresAt: row.lastPaid + CATALOG_LIMITS.staleMs };
+    const entry = this.entries.get(key);
+    const served = this.served.get(key);
+    if (!entry || !served) return undefined;
+    const lastPaid = Date.parse(entry.lastUpdated);
+    const versions = [{ ...served, entry }, ...(this.alternatives.get(key) ?? []).map(({ schemesPaid: _, ...v }) => v)];
+    const listed = { payTo: entry.accepts[0]!.payTo.toLowerCase(), domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers: this.payers.get(key)!, paid: this.paid.get(key)!, lastPaid, versions };
+    return { row: listed, expiresAt: lastPaid + CATALOG_LIMITS.maxAgeMs };
   }
 
   private loadPending(stored: unknown, now: number) {
@@ -740,13 +912,21 @@ export class Catalog {
       const paid = storedPaidAmount(row.paid);
       if (!payers.size) continue;
       if (!sameStrength(payers, paid, row.payers, row.paid)) adjusted = true;
-      waiting.set(row.key, { payTo, payers, paid, lastPaid, versions });
+      // Only a confirmation is saved, as `true`; any other value reads as none and is rewritten.
+      if (row.confirmed !== undefined && row.confirmed !== true) adjusted = true;
+      waiting.set(row.key, { payTo, domain: domainOf(versions[0]!.entry.resource), confirmed: row.confirmed === true, payers, paid, lastPaid, versions });
     }
-    for (const [key, row] of [...waiting].sort(([, a], [, b]) => a.lastPaid - b.lastPaid)) {
-      this.pending.set(key, row);
-      this.trimPending(row.payTo);
-    }
+    this.replayPending([...waiting].sort(([, a], [, b]) => a.lastPaid - b.lastPaid));
     return adjusted || this.pending.size !== stored.length;
+  }
+
+  /** Remember `rows` again in their order, each within the limits the catalog keeps now. */
+  private replayPending(rows: [string, WaitingEntry][]) {
+    this.pending.clear();
+    for (const [key, row] of rows) {
+      this.pending.set(key, row);
+      this.trimPending(key);
+    }
   }
 
   private put(key: string, entry: DiscoveryEntry, payers: Payers, paid: bigint) {
@@ -766,7 +946,7 @@ export class Catalog {
     this.schemesPaid.delete(key);
   }
 
-  /** Payer-count strength, used across the catalog. */
+  /** Payer-count strength, used across a catalog without origin control. */
   private strength(key: string): number {
     return strengthOf(this.payers.get(key));
   }
@@ -775,19 +955,40 @@ export class Catalog {
     return m === "paid" ? (this.paid.get(key) ?? 0n) : BigInt(this.strength(key));
   }
 
-  /**
-   * Free one slot among `keys` for a newcomer of strength `newcomer` (in measure `m`): the weakest entry goes if
-   * the newcomer is stronger, or if that entry has not been paid for staleMs. Returns false, changing nothing,
-   * when it is not.
-   */
-  private makeRoom(keys: string[], newcomer: bigint, m: Measure, now: number): boolean {
+  private weakest(keys: string[], measure: Measure) {
     let weakest: string | undefined;
-    for (const k of keys) if (weakest === undefined || this.weaker(k, weakest, m)) weakest = k;
-    if (weakest === undefined) return true;
-    const stale = (this.entries.get(weakest)?.lastUpdated ?? "") < new Date(now - CATALOG_LIMITS.staleMs).toISOString();
-    if (!stale && newcomer <= this.measure(weakest, m)) return false;
-    this.remove(weakest);
+    for (const key of keys) if (weakest === undefined || this.weaker(key, weakest, measure)) weakest = key;
+    return weakest;
+  }
+
+  private oldest(keys: string[]) {
+    let oldest: string | undefined;
+    for (const key of keys) if (oldest === undefined || this.stale(key, this.entries.get(oldest)!.lastUpdated)) oldest = key;
+    return oldest;
+  }
+
+  /**
+   * Add to `victims` the least recently paid of `keys` until fewer than `limit` of them are left, so a new entry
+   * fits. Returns false, adding none, when one of those entries has been paid within `staleMs`.
+   */
+  private takeStale(keys: string[], limit: number, cutoff: string, victims: Set<string>): boolean {
+    const left = keys.filter((key) => !victims.has(key));
+    const needed = left.length - limit + 1;
+    if (needed <= 0) return true;
+    const oldest = left.sort((a, b) => this.entries.get(a)!.lastUpdated.localeCompare(this.entries.get(b)!.lastUpdated)).slice(0, needed);
+    if (!this.stale(oldest.at(-1)!, cutoff)) return false;
+    for (const key of oldest) victims.add(key);
     return true;
+  }
+
+  private stale(key: string, cutoff: string) {
+    return this.entries.get(key)!.lastUpdated < cutoff;
+  }
+
+  private keepRecent(keys: string[], keep: number) {
+    if (keys.length <= keep) return;
+    keys.sort((a, b) => this.entries.get(b)!.lastUpdated.localeCompare(this.entries.get(a)!.lastUpdated));
+    for (const key of keys.slice(keep)) this.forget(key);
   }
 
   /** Whether entry a ranks below entry b in measure `m`: less strength, then less recently paid. */
@@ -950,7 +1151,7 @@ export class Catalog {
       };
     }
     const pending = Array.from(this.pending, ([key, row]) => ({
-      key, payers: Object.fromEntries(row.payers), paid: String(row.paid), lastPaid: row.lastPaid,
+      key, payers: Object.fromEntries(row.payers), paid: String(row.paid), lastPaid: row.lastPaid, confirmed: row.confirmed || undefined,
       versions: row.versions.map(({ score, at, entry }) => ({ score, at, entry })),
     }));
     return JSON.stringify({ ...out, pending: pending.length ? pending : undefined, merchantVerified: this.merchantVerified || undefined });

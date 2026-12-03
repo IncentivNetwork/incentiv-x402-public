@@ -114,7 +114,6 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   const facilitator = new x402Facilitator().register(NETWORK, eoaScheme).register(NETWORK, scheme);
   let originRefresh: ReturnType<typeof setInterval> | undefined;
   if (catalog) {
-    catalog.requireMerchantAuthorization();
     catalog.requireOriginControl();
     // Proofs are refreshed before they expire whether or not anyone reads the catalog, so a listing whose origin
     // still confirms it never drops out between requests.
