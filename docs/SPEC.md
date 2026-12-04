@@ -257,10 +257,10 @@ After a restart every listing is hidden until its origin confirms it again. A re
 #### Declaration rules
 
 - The resource is an `https` URL. IP literals in loopback, private, link-local, unique-local, unspecified or reserved ranges (in any spelling the URL parser accepts), `localhost`, and names under `.localhost`, `.local` or `.internal` are refused.
-- `info` must match the Bazaar shape. Its JSON `schema` is never compiled by the facilitator, and is refused if it uses `pattern` or `patternProperties` in a schema position, any reference keyword (`$ref`, `$id`, `$anchor`, or their dynamic and recursive forms), or nests more than 32 levels. Consumers should still not compile a served schema with untrusted regular expressions enabled.
-- In `description`, each run of line breaks and tabs becomes one space; it is dropped if it holds other control, bidirectional-override or zero-width characters, or exceeds 500 characters. `mimeType` must be a plain `type/subtype` with optional parameters, at most 100 characters.
-- The extension is at most 4,096 characters as JSON; a whole entry, including its payment requirements (standard fields and the `extra` fields above), at most 8,192.
-- `extra` keeps only `entryPoint` (an address, for `incentiv-userop`) and `paymentFlow` when it is `upfront`.
+- `info` must match the Bazaar shape. The extension's JSON `schema`, beside `info`, is never compiled by the facilitator, and is refused if it uses `pattern` or `patternProperties` in a schema position, any reference keyword (`$ref`, `$id`, `$anchor`, or their dynamic and recursive forms), or nests more than 32 levels. Values inside `info` are not checked for these keywords, so consumers should still not compile any served schema with untrusted regular expressions enabled.
+- In `description`, each run of line breaks and tabs becomes one space; it is dropped if it holds other control, bidirectional-override or zero-width characters, or exceeds 500 characters. A `mimeType` that is not a plain `type/subtype` with optional parameters, at most 100 characters, is dropped.
+- The extension is at most 4,096 characters as JSON; a whole entry, including its payment requirements (standard fields and the `extra` fields below), at most 8,192.
+- `extra` keeps only `entryPoint` (an address, for `incentiv-userop`) and, in either scheme, `paymentFlow` when it is `upfront`.
 - `info.input.pathParams` belong to one request and are not stored.
 
 #### Versions
