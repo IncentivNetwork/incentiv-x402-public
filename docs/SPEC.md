@@ -244,13 +244,13 @@ The resource's origin confirms its recipients with `GET https://<host>/.well-kno
 { "network": "eip155:24101", "payTo": ["0x…"] }
 ```
 
-`payTo` lists at most 128 addresses. The response is at most 8 KiB, must arrive within 2 seconds, and redirects are not followed. The facilitator connects only if every address the host resolves to is public: IPv4 outside private, reserved and relay ranges (including `192.88.99.0/24`), IPv6 inside `2000::/3` and outside `2001::/23` and `2002::/16`. A resource URL with a port other than 443, a hostname ending in a dot, or a non-public IP literal is never confirmed; credentials are not part of a cataloged URL.
+`payTo` lists at most 128 addresses. The response is at most 8 KiB, must arrive within 2 seconds, and redirects are not followed. The facilitator connects only if every address the host resolves to is public: IPv4 outside private, reserved and relay ranges (including `192.88.99.0/24`), IPv6 inside `2000::/3` and outside `2001::/23`, `2002::/16` and documentation ranges. It then connects to none but those addresses and verifies the TLS certificate for the hostname. A resource URL with a port other than 443, a hostname ending in a dot, or a non-public IP literal is never confirmed; credentials are not part of a cataloged URL.
 
 | Answer | Effect |
 | --- | --- |
 | A document listing the `payTo` | Confirmed, cached for up to an hour and refreshed in the background |
-| `404`, `410`, or a well-formed document (a CAIP-2 `network`, a `payTo` array of at most 128 addresses) not listing the `payTo` for `eip155:24101` | Denied: the origin's listings and waiting listings for every recipient it does not list are removed |
-| Anything else (DNS failure, non-public address, another status or content type, a redirect, an oversized or malformed body, a timeout) | Failed: the last confirmation holds until it expires, then the listing is hidden. Payments still settle but are not recorded. The listing keeps its place and is dropped after 30 days unpaid |
+| `404`, `410`, or a well-formed document (a CAIP-2 `network`, with a decimal chain id for `eip155`, and a `payTo` array of at most 128 addresses) not listing the `payTo` for `eip155:24101` | Denied: the origin's listings and waiting listings for every recipient it does not list are removed |
+| Anything else (DNS failure, non-public address, a connection or TLS error, another status or content type, a redirect, an oversized or malformed body, a timeout) | Failed: the last confirmation holds until it expires. After that the listing is hidden and payments for it settle but are not recorded; it keeps its place and is dropped after 30 days unpaid |
 
 After a restart every listing is hidden until its origin confirms it again. A removed recipient is denied at the next refresh, within about an hour. If a cached confirmation lacks a new listing's recipient, the origin is read again at most once every 30 seconds, so an added recipient is picked up quickly; that read never removes recipients. A failing origin is read again at most every 30 seconds.
 
