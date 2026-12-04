@@ -74,6 +74,9 @@ test("the retired self-host guide redirects to the deployment guide", async () =
           assert.ok(page.headers.get(name), `the page sends ${name}`);
           assert.equal(res.headers.get(name), page.headers.get(name), `${method} ${path}: ${name}`);
         }
+        // The values themselves: no referrer to GitHub, and no browser keeps the redirect beyond five minutes.
+        assert.equal(res.headers.get("referrer-policy"), "no-referrer", `${method} ${path}`);
+        assert.equal(res.headers.get("cache-control"), "public, max-age=300", `${method} ${path}`);
       }
       // Other methods get the service's JSON 404, as on every page, not an answer of Express's own.
       for (const method of ["OPTIONS", "POST"]) {
