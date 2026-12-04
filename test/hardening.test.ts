@@ -20,7 +20,7 @@ import express from "express";
 import { createFacilitatorApp, rateKey } from "../src/facilitator/app.js";
 import { OriginVerifier, domainOf, originOf, parseOriginDocument, readOrigin, resolveOriginEndpoint } from "../src/facilitator/origin-verifier.js";
 import { Catalog, CATALOG_LIMITS, QueryTooLongError, createMerchantListingExtension } from "../src/facilitator/catalog.js";
-import { CATALOG_SNAPSHOT_TIMEOUT_MS } from "../src/facilitator/catalog-snapshot.js";
+import { CATALOG_SNAPSHOT_TIMEOUT_MS, competitionExceedsBudget } from "../src/facilitator/catalog-snapshot.js";
 import { ERC1271_GAS, LISTING_CHECK_MS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_SIGN_MS, listingDigest, listingTypedData } from "../src/facilitator/merchant-listing.js";
 import { CLAIM_TTL_MS, FileStore, MemoryStore, NONCE_USED_GRACE_MS, RESULT_TTL_MS } from "../src/facilitator/store.js";
 import { claimSubmission } from "../src/facilitator/claim-recovery.js";
@@ -2496,8 +2496,11 @@ test("startup schedules a bounded save for an unchanged legacy catalog with over
   assert.equal(loaded.list({}).pagination.total, 1);
   await (loaded as unknown as { writeInBackground(): Promise<void> }).writeInBackground();
   const compacted = JSON.parse(readFileSync(path, "utf8"));
-  assert.equal(compacted.pending.length < legacy.pending.length, true);
-  assert.ok(compacted.pending.some((row: { key: string }) => row.key === legacy.pending[0].key), "the other domain keeps its turn");
+  type Row = { key: string; versions: { entry?: unknown; fingerprint?: string }[] };
+  assert.equal(compacted.pending.length, legacy.pending.length, "every waiting route keeps its score");
+  assert.ok(compacted.pending.every((row: Row) => /^[0-9a-f]{64}$/.test(row.versions[0]!.fingerprint ?? "")));
+  assert.ok(compacted.pending.some((row: Row) => !row.versions[0]!.entry), "some details are over the budget");
+  assert.ok(compacted.pending.find((row: Row) => row.key === legacy.pending[0].key).versions[0].entry, "the other domain keeps its turn");
   assert.deepEqual(Object.keys(compacted).filter((key) => key !== "pending"), Object.keys(legacy).filter((key) => key !== "pending"));
 });
 
@@ -2525,19 +2528,45 @@ test("a bounded save gives the competing versions on each domain a turn", async 
     ...Array.from({ length: 1_000 }, (_, i) => at(`https://api.example.com/listed-${i}`, addr(1000 + i))),
     other,
   ])));
-  assert.ok(statSync(path).size > 8 * 1024 * 1024);
+  assert.equal(competitionExceedsBudget([], Object.values(JSON.parse(readFileSync(path, "utf8")))), true);
   const loaded = open(() => now);
   assert.equal(loaded.list({}).pagination.total, 1_001);
   await (loaded as unknown as { writeInBackground(): Promise<void> }).writeInBackground();
-  const compacted = JSON.parse(readFileSync(path, "utf8"));
-  assert.equal(Object.keys(compacted).length, 1_001);
-  assert.ok(Object.values(compacted).some((entry) => !(entry as { alternatives?: unknown }).alternatives), "the budget dropped some");
-  assert.equal(compacted[other[0]].alternatives.length, 1, "the other domain keeps its turn");
+  type SavedAlternate = { score: number; fingerprint: string; entry?: Listed };
+  const compacted = JSON.parse(readFileSync(path, "utf8")) as Record<string, { alternatives: SavedAlternate[] }>;
+  const entries = Object.values(compacted);
+  assert.equal(entries.length, 1_001);
+  for (const { alternatives } of entries) {
+    assert.equal(alternatives.length, 1, "every listing keeps its competing version");
+    assert.equal(alternatives[0]!.score, 1);
+    assert.match(alternatives[0]!.fingerprint, /^[0-9a-f]{64}$/);
+  }
+  assert.ok(entries.some(({ alternatives }) => alternatives[0]!.entry === undefined), "some versions keep only their scores");
+  assert.ok(compacted[other[0]]!.alternatives[0]!.entry, "the other domain keeps its listing details");
+  assert.equal(competitionExceedsBudget([], entries), false);
 });
 
-test("a refused entry and its competing version scores survive restarts", (t) => {
-  const { open } = catalogOnDisk(t, "x402-waiting-");
+/** Leave the details of every waiting route and competing version out of the saved catalog, as the disk budget can. */
+const withoutSavedDetails = (path: string) => {
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  const strip = (versions: Record<string, unknown>[]) => versions.map(({ entry: _entry, schemesPaid: _schemes, ...score }) => score);
+  for (const [key, value] of Object.entries(saved)) {
+    if (key !== "pending" && value && typeof value === "object" && "alternatives" in value) {
+      (value as { alternatives: Record<string, unknown>[] }).alternatives = strip((value as { alternatives: Record<string, unknown>[] }).alternatives);
+    }
+  }
+  for (const row of saved.pending ?? []) row.versions = strip(row.versions);
+  writeFileSync(path, JSON.stringify(saved));
+};
+
+for (const details of ["saved", "left out"] as const) test(`a refused entry and its competing version scores survive restarts, details ${details}`, (t) => {
+  const { path, open } = catalogOnDisk(t, `x402-waiting-${details === "saved" ? "detailed" : "scores"}-`);
   const clock = () => Date.parse("2026-11-20T00:00:00Z");
+  const restart = () => {
+    c.flush();
+    if (details === "left out") withoutSavedDetails(path);
+    return open(clock);
+  };
   let c = open(clock);
   for (let i = 0; i < CATALOG_LIMITS.maxEntriesPerPayTo; i++) {
     assert.equal(c.record(payload(`https://junk.example/${i}`) as never, { ...req(), amount: "10" }, undefined, addr(1 + i)).status, "success");
@@ -2552,16 +2581,25 @@ test("a refused entry and its competing version scores survive restarts", (t) =>
   assert.equal(c.list({ payTo: merchant, limit: 100 }).items.some((e) => e.resource === url), false, "nothing was pushed out for it");
   // B is paid 7 more times while waiting (8 in all), each refused while A has earned more.
   for (let i = 1; i < 8; i++) assert.equal(c.record(payload(url, b) as never, req(), undefined, addr(2000 + i)).status, "rejected");
-  c.flush();
-  c = open(clock);
+  const waiting = (catalog: Catalog) => {
+    const { payTo, domain, confirmed, payers, paid, lastPaid, versions } = (catalog as unknown as { pending: Map<string, WaitingRow> }).pending.get(`GET ${url} eip155:24101 ${merchant.toLowerCase()}`)!;
+    return { payTo, domain, confirmed, payers, paid, lastPaid, versions: versions.map(({ fingerprint, score, at }) => ({ fingerprint, score, at })) };
+  };
+  const before = waiting(c);
+  c = restart();
+  // The route keeps what it earned, and the limits count it as before.
+  assert.deepEqual(waiting(c), before);
   // A's next payment gets it in, with what it earned (11).
   assert.equal(c.record(payload(url) as never, req(), undefined, addr(1010)).status, "success");
-  c.flush();
-  c = open(clock);
+  c = restart();
   // B keeps competing from the 8 it earned while waiting: it takes over on its 4th payment after admission (12 > 11).
   const outcomes = [0, 1, 2, 3].map((i) => c.record(payload(url, b) as never, req(), undefined, addr(3000 + i)).status);
   assert.deepEqual(outcomes, ["rejected", "rejected", "rejected", "success"]);
+  // The payment brings B's details back: they are what is served.
+  const served = c.list({ payTo: merchant, limit: 100 }).items.find((e) => e.resource === url)!;
+  assert.deepEqual((served.extensions as { bazaar: { info: { output: unknown } } }).bazaar.info.output, b.info.output);
 });
+type WaitingRow = { payTo: string; domain: string; confirmed: boolean; payers: Map<string, number>; paid: bigint; lastPaid: number; versions: { fingerprint: string; score: number; at: number }[] };
 
 test("a refused self-payment leaves a waiting route's saved versions and last payment alone", (t) => {
   const { path, open } = catalogOnDisk(t, "x402-waiting-self-payment-", { maxEntriesPerPayTo: 1 });
@@ -2708,7 +2746,7 @@ test("reopening the catalog saves each field it corrects on served, competing an
   const aheadIso = new Date(ahead).toISOString();
   const capped = CATALOG_LIMITS.maxPaymentsPerPayer;
   // Each case spoils one saved field and reads it back: [name, holder, field, saved value, value after loading].
-  const cases: [string, (saved: Saved) => { [k: string]: unknown }, string, unknown, unknown][] = [
+  const cases: [string, (saved: Saved) => { [k: string]: unknown }, string, unknown, unknown, boolean?][] = [
     ["served scoreAt", (saved) => saved[key]!, "scoreAt", ahead, now],
     ["served scheme time", (saved) => saved[key]!.schemesPaid, "incentiv-eoa-tx", ahead, now],
     ["served payments by one payer", (saved) => saved[key]!.payers, addr(21), capped + 5, capped],
@@ -2721,17 +2759,67 @@ test("reopening the catalog saves each field it corrects on served, competing an
     ["waiting payments by one payer", (saved) => saved.pending[0]!.payers, addr(23), capped + 5, capped],
     ["waiting total", (saved) => saved.pending[0]!, "paid", "-1", "0"],
     ["waiting host confirmation", (saved) => saved.pending[0]!, "confirmed", "yes", undefined],
+    ["score-only competing at", (saved) => saved[key]!.alternatives[0]!, "at", ahead, now, true],
+    ["score-only waiting at", (saved) => saved.pending[0]!.versions[0]!, "at", ahead, now, true],
   ];
-  for (const [name, holder, field, later, clamped] of cases) {
+  for (const [name, holder, field, later, clamped, scoreOnly] of cases) {
     const saved = JSON.parse(clean) as Saved;
     holder(saved)[field] = later;
     writeFileSync(path, JSON.stringify(saved));
+    if (scoreOnly) withoutSavedDetails(path);
     open(clock);
     assert.equal(holder(JSON.parse(readFileSync(path, "utf8")) as Saved)[field], clamped, name);
     const file = statSync(path).ino;
     open(clock);
     assert.equal(statSync(path).ino, file, `${name}: a clean file is not rewritten`);
   }
+});
+
+test("score-only competition rejects invalid fingerprints and waiting route keys", (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-score-only-validation-", { maxEntriesPerPayTo: 1 });
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const clock = () => now;
+  const catalog = open(clock);
+  const listed = "https://api.example.com/listed";
+  const waiting = "https://api.example.com/waiting";
+  const version = bazaar();
+  version.info.output = { type: "json", example: { other: true } };
+  const key = `GET ${listed} eip155:24101 ${merchant.toLowerCase()}`;
+  assert.equal(catalog.record(payload(listed) as never, req(), undefined, addr(21)).status, "success");
+  assert.equal(catalog.record(payload(listed, version) as never, req(), undefined, addr(22)).status, "rejected");
+  catalog.flush();
+  // Capture the fingerprint while this version is still competing. The next payment makes it the served version.
+  const { fingerprint: servedFingerprint } = JSON.parse(readFileSync(path, "utf8"))[key].alternatives[0];
+  assert.equal(catalog.record(payload(listed, version) as never, req(), undefined, addr(24)).status, "success");
+  assert.equal(catalog.record(payload(waiting) as never, req(), undefined, addr(23)).status, "rejected");
+  catalog.flush();
+  withoutSavedDetails(path);
+  const original = JSON.parse(readFileSync(path, "utf8"));
+
+  const [valid] = original[key].alternatives;
+  const [validRow] = original.pending;
+  // Exercise one bad version at a time so a version limit cannot mask a missing check.
+  for (const [label, invalid] of [
+    ["malformed fingerprint", { ...valid, fingerprint: "invalid" }],
+    ["served fingerprint", { ...valid, fingerprint: servedFingerprint }],
+    ["duplicate fingerprint", { ...valid, score: valid.score + 1 }],
+  ] as const) {
+    original[key].alternatives = [valid, invalid];
+    writeFileSync(path, JSON.stringify(original));
+    open(clock);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8"))[key].alternatives, [valid], label);
+  }
+
+  original[key].alternatives = [valid];
+  original.pending = [
+    validRow,
+    { ...validRow, key: validRow.key.replace(waiting, "https://127.0.0.1/waiting") },
+    { ...validRow, key: validRow.key.replace(waiting, `https://api.example.com/${"a".repeat(CATALOG_LIMITS.maxUrlChars)}`) },
+    { ...validRow, key: `GET ${waiting} eip155:24101 invalid` },
+  ];
+  writeFileSync(path, JSON.stringify(original));
+  open(clock);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).pending, [validRow]);
 });
 
 test("a waiting route saved under the key of another listing is dropped", (t) => {
@@ -5088,16 +5176,17 @@ test("an origin denial that comes after the listing deadline still removes the o
   assert.equal(catalog.list({}).pagination.total, 0, "a later confirmation does not bring back what the origin denied");
 });
 
-test("an origin denial removes its waiting routes, whose origins the background checks cover", async (t) => {
+for (const details of ["saved", "left out"] as const) test(`an origin denial removes its waiting routes with details ${details}`, async (t) => {
   const { path, open } = catalogOnDisk(t, "x402-origin-waiting-", { maxEntriesPerPayTo: 1 });
   let now = 0;
   const denied = new Set<string>();
   const checked: string[] = [];
-  const catalog = open(Date.now);
-  catalog.requireOriginControl(new OriginVerifier(() => now, async (origin) => {
+  let catalog = open(Date.now);
+  const verifier = () => new OriginVerifier(() => now, async (origin) => {
     checked.push(origin);
     return new Set(denied.has(origin) ? [] : [listingAccount.address.toLowerCase()]);
-  }));
+  });
+  catalog.requireOriginControl(verifier());
   const quote = req(listingAccount.address);
   const client = { request: async () => "0x" } as never;
   const listed = await signListing(payload("https://listed.example.com/a", bazaar(), quote.payTo) as PaymentPayload, quote);
@@ -5109,6 +5198,12 @@ test("an origin denial removes its waiting routes, whose origins the background 
     return Object.keys(JSON.parse(readFileSync(path, "utf8")).pending ?? {}).length;
   };
   assert.equal(waitingRoutes(), 1);
+  if (details === "left out") {
+    withoutSavedDetails(path);
+    catalog = open(Date.now);
+    catalog.requireOriginControl(verifier());
+    assert.equal(waitingRoutes(), 1);
+  }
   checked.length = 0;
   denied.add("https://waiting.example.com");
   now += 26 * 60_000;

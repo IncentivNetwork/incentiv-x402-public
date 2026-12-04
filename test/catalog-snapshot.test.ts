@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,20 +8,28 @@ import { setImmediate } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import {
   CATALOG_COMPETITION_BYTES,
+  competitionExceedsBudget,
   writeCatalogSnapshot,
   writeCatalogSnapshotInWorker,
   type CatalogSnapshot,
 } from "../src/facilitator/catalog-snapshot.js";
 
-test("synchronous and background snapshots cap UTF-8 competition without dropping served rows", async (t) => {
+/** The UTF-8 bytes `entry` and `schemesPaid` add to a saved file: what the disk budget counts. */
+const detailBytes = (saved: { pending?: { versions: object[] }[]; [key: string]: unknown }) => {
+  const all = JSON.stringify(saved);
+  const bare = JSON.stringify(saved, (field, value) => (field === "entry" || field === "schemesPaid" ? undefined : value));
+  return Buffer.byteLength(all) - Buffer.byteLength(bare);
+};
+
+test("synchronous and background snapshots keep every score and cap UTF-8 details", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "x402-catalog-snapshot-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const path = join(dir, "catalog.json");
   const syncPath = join(dir, "sync.json");
-  const paid = { description: "界".repeat(4_000) };
-  const waiting = Array.from({ length: 800 }, (_, key) => ({ key, versions: [{ entry: paid }] }));
+  const entry = { description: "界".repeat(4_000) };
+  const waiting = Array.from({ length: 800 }, (_, key) => ({ key, versions: [{ score: key, fingerprint: `${key}`, entry }] }));
   const snapshot: CatalogSnapshot = {
-    entries: [{ key: "GET https://example.com/", entry: { resource: "https://example.com/" }, alternatives: [paid] }],
+    entries: [{ key: "GET https://example.com/", entry: { resource: "https://example.com/" }, alternatives: [{ score: 1, entry }] }],
     pending: waiting.toReversed().map((row) => ({ domain: "example.com", row })),
     merchantVerified: true,
   };
@@ -29,21 +37,24 @@ test("synchronous and background snapshots cap UTF-8 competition without droppin
   writeCatalogSnapshot(syncPath, snapshot);
   assert.deepEqual(readFileSync(path), readFileSync(syncPath));
 
-  const { pending, ...served } = JSON.parse(readFileSync(path, "utf8"));
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  const { pending, ...served } = saved;
   const key = snapshot.entries[0]!.key;
   assert.equal(served[key].resource, "https://example.com/");
   assert.equal(served.merchantVerified, true);
-  assert.ok(pending.length < waiting.length, "some waiting rows exceeded the disk budget");
-  assert.deepEqual(pending, waiting.slice(-pending.length), "newest waiting rows are kept in their original order");
-  const baseline = JSON.stringify({ [key]: snapshot.entries[0]!.entry, merchantVerified: true });
-  assert.ok(statSync(path).size - Buffer.byteLength(baseline) <= CATALOG_COMPETITION_BYTES);
+  assert.deepEqual(pending.map(({ key, versions: [{ score, fingerprint }] }: typeof waiting[number]) => ({ key, score, fingerprint })),
+    waiting.map(({ key, versions: [{ score, fingerprint }] }) => ({ key, score, fingerprint })), "every waiting row keeps its score, in order");
+  const detailed = pending.filter((row: typeof waiting[number]) => row.versions[0]!.entry);
+  assert.ok(detailed.length < waiting.length, "some details exceeded the disk budget");
+  assert.deepEqual(detailed, waiting.slice(-detailed.length), "the newest waiting rows keep their details");
+  assert.ok(detailBytes(saved) <= CATALOG_COMPETITION_BYTES);
 });
 
-test("recent waiting routes cannot crowd out other domains or alternate versions from the disk budget", async (t) => {
+test("recent waiting routes cannot crowd out the details of other domains or alternate versions", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "x402-catalog-fairness-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const path = join(dir, "catalog.json");
-  const version = { entry: { description: "界".repeat(4_000) } };
+  const version = { score: 1, entry: { description: "界".repeat(4_000) } };
   const versions = [1, 2, 3].map((score) => ({ ...version, score }));
   const pending: CatalogSnapshot["pending"] = Array.from({ length: 250 }, (_, key) => ({
     domain: `busy-${Math.floor(key / 50)}.example`,
@@ -57,27 +68,24 @@ test("recent waiting routes cannot crowd out other domains or alternate versions
     merchantVerified: true,
   });
   const saved = JSON.parse(readFileSync(path, "utf8"));
-  assert.ok(saved.pending.length < pending.length);
+  assert.equal(saved.pending.length, pending.length);
+  assert.ok(saved.pending.some((row: { versions: { entry?: unknown }[] }) => !row.versions[0]!.entry));
   assert.deepEqual(saved.pending[0], quiet);
   assert.deepEqual(saved.served.alternatives, [version]);
-  assert.ok(statSync(path).size - Buffer.byteLength(JSON.stringify({
-    served: { resource: "https://quiet.example" }, merchantVerified: true,
-  })) <= CATALOG_COMPETITION_BYTES);
+  assert.ok(detailBytes(saved) <= CATALOG_COMPETITION_BYTES);
 });
 
 test("an alternate version takes its turn before later waiting routes fill the disk budget", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "x402-catalog-turns-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const path = join(dir, "catalog.json");
-  // A row takes its JSON and a comma; the budget also holds the pending field around the rows.
   const row = (key: string, bytes: number) => {
-    const versions = (description: string) => [{ score: 1, entry: { description } }];
-    return { key, versions: versions("a".repeat(bytes - Buffer.byteLength(JSON.stringify({ key, versions: versions("") })) - 1)) };
+    const overhead = Buffer.byteLength(',"entry":{"description":""}');
+    return { key, versions: [{ score: 1, fingerprint: key, entry: { description: "a".repeat(bytes - overhead) } }] };
   };
-  const budget = CATALOG_COMPETITION_BYTES - ',"pending":[]'.length;
   const first = row("first", 4 * 1024 * 1024);
-  // Taken before the alternate, the second row would leave it one byte.
-  const second = row("second", budget - 4 * 1024 * 1024 - 1);
+  // If the second waiting route took its turn before the alternate, only one detail byte would remain.
+  const second = row("second", CATALOG_COMPETITION_BYTES - 4 * 1024 * 1024 - 1);
   const alternatives = [{ score: 1, entry: { description: "alternate" } }];
   writeCatalogSnapshot(path, {
     entries: [{ key: "serving", entry: {}, alternatives }],
@@ -86,8 +94,8 @@ test("an alternate version takes its turn before later waiting routes fill the d
   });
   const saved = JSON.parse(readFileSync(path, "utf8"));
   assert.deepEqual(saved.serving.alternatives, alternatives);
-  assert.deepEqual(saved.pending, [first]);
-  assert.ok(statSync(path).size - Buffer.byteLength('{"serving":{}}') <= CATALOG_COMPETITION_BYTES);
+  assert.deepEqual(saved.pending, [{ key: second.key, versions: [{ score: 1, fingerprint: second.key }] }, first]);
+  assert.ok(detailBytes(saved) <= CATALOG_COMPETITION_BYTES);
 });
 
 test("snapshots retain alternate versions when the competition fits", (t) => {
@@ -100,39 +108,40 @@ test("snapshots retain alternate versions when the competition fits", (t) => {
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { listing: { ...entry, alternatives } });
 });
 
-test("a snapshot keeps the strongest alternate when the budget cannot fit both versions", (t) => {
+test("a snapshot keeps the strongest alternate's details when the budget cannot fit both versions", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "x402-catalog-partial-alternatives-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const path = join(dir, "catalog.json");
-  const strongest = { score: 20, entry: { description: "s".repeat(100) } };
-  const weaker = { score: 10, entry: { description: "w".repeat(100) } };
-  const waiting = { key: "waiting", listing: "a".repeat(CATALOG_COMPETITION_BYTES - 220) };
+  const strongest = { score: 20, fingerprint: "s", entry: { description: "s".repeat(100) } };
+  const weaker = { score: 10, fingerprint: "w", entry: { description: "w".repeat(100) } };
+  // The waiting row's details leave room for one alternate version's.
+  const waiting = { key: "waiting", versions: [{ score: 1, entry: { listing: "a".repeat(CATALOG_COMPETITION_BYTES - 220) } }] };
   writeCatalogSnapshot(path, {
     entries: [{ key: "serving", entry: {}, alternatives: [strongest, weaker] }],
     pending: [{ domain: "waiting.example", row: waiting }],
     merchantVerified: false,
   });
   const saved = JSON.parse(readFileSync(path, "utf8"));
-  assert.equal(saved.pending.length, 1);
-  assert.deepEqual(saved.serving.alternatives, [strongest]);
-  assert.ok(statSync(path).size - Buffer.byteLength('{"serving":{}}') <= CATALOG_COMPETITION_BYTES);
+  assert.deepEqual(saved.pending, [waiting]);
+  assert.deepEqual(saved.serving.alternatives, [strongest, { score: 10, fingerprint: "w" }]);
+  assert.ok(detailBytes(saved) <= CATALOG_COMPETITION_BYTES);
 });
 
-test("a smaller alternate survives when the stronger version cannot fit in the remaining budget", (t) => {
+test("a smaller alternate keeps its details when the stronger version cannot fit", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "x402-catalog-smaller-alternate-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const path = join(dir, "catalog.json");
-  const strongest = { score: 20, entry: { description: "s".repeat(400) } };
-  const smaller = { score: 10, entry: { description: "small" } };
-  const waiting = { key: "waiting", listing: "a".repeat(CATALOG_COMPETITION_BYTES - 220) };
+  const strongest = { score: 20, fingerprint: "strongest", entry: { description: "s".repeat(400) } };
+  const smaller = { score: 10, fingerprint: "smaller", entry: { description: "small" } };
+  const waiting = { key: "waiting", versions: [{ score: 30, entry: { description: "a".repeat(CATALOG_COMPETITION_BYTES - 220) } }] };
   writeCatalogSnapshot(path, {
     entries: [{ key: "serving", entry: {}, alternatives: [strongest, smaller] }],
     pending: [{ domain: "waiting.example", row: waiting }],
     merchantVerified: false,
   });
   const saved = JSON.parse(readFileSync(path, "utf8"));
-  assert.deepEqual(saved.serving.alternatives, [smaller]);
-  assert.ok(statSync(path).size - Buffer.byteLength('{"serving":{}}') <= CATALOG_COMPETITION_BYTES);
+  assert.deepEqual(saved.serving.alternatives, [{ score: 20, fingerprint: "strongest" }, smaller]);
+  assert.equal(competitionExceedsBudget(saved.pending, [saved.serving]), false);
 });
 
 test("a snapshot stays valid JSON when an empty entry keeps alternate versions", (t) => {

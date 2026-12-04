@@ -7,32 +7,33 @@ export const CATALOG_COMPETITION_BYTES = 8 * 1024 * 1024;
 const BATCH_SIZE = 32;
 /** A full catalog saves in about two seconds (docs/DEPLOY.md), so a worker still running after this has stalled. */
 export const CATALOG_SNAPSHOT_TIMEOUT_MS = 60_000;
-const PENDING_FIELD_BYTES = ',"pending":[]'.length;
-const ALTERNATIVES_FIELD_BYTES = ',"alternatives":'.length;
+
+/** A saved version: its score and fingerprint always, its details (`entry`, `schemesPaid`) only within the budget. */
+type SavedVersion = { entry?: unknown; schemesPaid?: unknown; [field: string]: unknown };
 
 export interface CatalogSnapshot {
   /** An entry's or a waiting row's `payers` can be the catalog's own Map, written as an object. */
-  entries: { key: string; domain?: string; entry: object; alternatives?: object[] }[];
+  entries: { key: string; domain?: string; entry: object; alternatives?: SavedVersion[] }[];
   /** Newest payment first, in the order waiting rows are considered for the disk budget. */
-  pending: { domain: string; row: object }[];
+  pending: { domain: string; row: { versions: SavedVersion[] } }[];
   merchantVerified: boolean;
 }
 
-/** Count legacy competition until it crosses the disk budget, without serializing the rest of the catalog. */
+const withoutDetails = ({ entry: _entry, schemesPaid: _schemes, ...score }: SavedVersion) => score;
+
+/** The UTF-8 bytes a version's details add to its JSON: what the disk budget counts. */
+function detailBytes(version: SavedVersion) {
+  return Buffer.byteLength(JSON.stringify(version)) - Buffer.byteLength(JSON.stringify(withoutDetails(version)));
+}
+
+/** Count saved details until they cross the disk budget, without serializing the rest of the catalog. */
 export function competitionExceedsBudget(pending: unknown, entries: Iterable<{ alternatives?: unknown }>) {
   try {
     let bytes = 0;
-    if (Array.isArray(pending) && pending.length) {
-      bytes = PENDING_FIELD_BYTES - 1;
-      for (const row of pending) {
-        bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
-        if (bytes > CATALOG_COMPETITION_BYTES) return true;
-      }
-    }
-    for (const row of entries) {
-      const alternatives = row?.alternatives;
-      if (!Array.isArray(alternatives) || !alternatives.length) continue;
-      bytes += ALTERNATIVES_FIELD_BYTES + Buffer.byteLength(JSON.stringify(alternatives));
+    const rows: unknown[] = Array.isArray(pending) ? pending : [];
+    for (const versions of [...rows.map((row) => (row as { versions?: unknown } | null)?.versions), ...[...entries].map((row) => row?.alternatives)]) {
+      if (!Array.isArray(versions)) continue;
+      for (const version of versions) if (version && typeof version === "object") bytes += detailBytes(version as SavedVersion);
       if (bytes > CATALOG_COMPETITION_BYTES) return true;
     }
     return false;
@@ -63,10 +64,21 @@ function* byDomain<T extends { domain?: string }>(items: Iterable<T>) {
 }
 
 function serialize({ entries, pending, merchantVerified }: CatalogSnapshot): string {
-  // Count UTF-8 bytes, including the optional fields and their delimiters.
-  let remaining = CATALOG_COMPETITION_BYTES - PENDING_FIELD_BYTES;
-  const keptPending = new Map<CatalogSnapshot["pending"][number], string>();
-  const keptAlternatives = new Map<string, string>();
+  // Every waiting route and competing version is saved with its score. Their details share the budget, counted in
+  // UTF-8 bytes; those left out come back with the version's next payment.
+  let remaining = CATALOG_COMPETITION_BYTES;
+  // Versions come strongest first. Skip details that cannot fit so smaller versions can still keep theirs.
+  const detailed = new Map<object, Set<number>>();
+  const keep = (row: object, versions: SavedVersion[]) => {
+    const kept = new Set<number>();
+    for (const [i, version] of versions.entries()) {
+      const bytes = detailBytes(version);
+      if (bytes > remaining) continue;
+      remaining -= bytes;
+      kept.add(i);
+    }
+    if (kept.size) detailed.set(row, kept);
+  };
   const waiting = byDomain(pending);
   const competing = byDomain(entries.filter(({ alternatives }) => alternatives?.length));
 
@@ -75,44 +87,30 @@ function serialize({ entries, pending, merchantVerified }: CatalogSnapshot): str
   let alternate = competing.next();
   while (!row.done || !alternate.done) {
     if (!row.done) {
-      const json = JSON.stringify(row.value.row);
-      const bytes = Buffer.byteLength(json) + 1;
-      if (bytes <= remaining) {
-        remaining -= bytes;
-        keptPending.set(row.value, json);
-      }
+      keep(row.value, row.value.row.versions);
       row = waiting.next();
     }
     if (!alternate.done) {
-      const { key, alternatives } = alternate.value;
-      // Consider stronger versions first, counting the field, array and comma delimiters.
-      let bytes = ALTERNATIVES_FIELD_BYTES + 2;
-      const kept: string[] = [];
-      for (const version of alternatives ?? []) {
-        const json = JSON.stringify(version);
-        const size = Buffer.byteLength(json) + (kept.length ? 1 : 0);
-        if (bytes + size > remaining) continue;
-        bytes += size;
-        kept.push(json);
-      }
-      if (kept.length) {
-        remaining -= bytes;
-        keptAlternatives.set(key, `,"alternatives":[${kept.join(",")}]`);
-      }
+      keep(alternate.value, alternate.value.alternatives!);
       alternate = competing.next();
     }
   }
+  const saved = (row: object, versions: SavedVersion[]) => {
+    const kept = detailed.get(row);
+    return versions.map((version, i) => kept?.has(i) ? version : withoutDetails(version));
+  };
 
-  const fields = entries.map(({ key, entry }) => {
+  const fields = entries.map((row) => {
+    const { key, entry, alternatives } = row;
     let json = JSON.stringify(entry);
-    const alternatives = keptAlternatives.get(key);
-    if (alternatives) {
-      json = `${json.slice(0, -1)}${json === "{}" ? alternatives.slice(1) : alternatives}}`;
+    if (alternatives?.length) {
+      const field = `,"alternatives":${JSON.stringify(saved(row, alternatives))}`;
+      json = `${json.slice(0, -1)}${json === "{}" ? field.slice(1) : field}}`;
     }
     return `${JSON.stringify(key)}:${json}`;
   });
-  if (keptPending.size) {
-    const rows = pending.toReversed().flatMap((row) => keptPending.get(row) ?? []);
+  if (pending.length) {
+    const rows = pending.toReversed().map((item) => JSON.stringify({ ...item.row, versions: saved(item, item.row.versions) }));
     fields.push(`"pending":[${rows.join(",")}]`);
   }
   if (merchantVerified) fields.push('"merchantVerified":true');

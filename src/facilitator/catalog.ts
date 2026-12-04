@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -125,17 +126,21 @@ interface Version {
   score: number;
   at: number;
 }
-/** A version competing with the served one, with its own details and the schemes it was paid with. */
+/**
+ * A version competing with the served one, with the schemes it was paid with. Its details are absent when a restart
+ * found them left out of the saved catalog: its next payment brings them again, and every decision about it is made
+ * then.
+ */
 interface Alternative extends Version {
-  entry: DiscoveryEntry;
+  entry?: DiscoveryEntry;
   schemesPaid: SchemesPaid;
 }
-type WaitingVersion = Version & { entry: DiscoveryEntry };
+type WaitingVersion = Version & { entry?: DiscoveryEntry };
 /**
- * A refused entry's strength. `domain` is the resource's `domainOf`, kept in memory only. `confirmed` says its host has
+ * A refused entry's strength. The resource's origin and domain are kept in memory. `confirmed` says its host has
  * confirmed its payTo, and is saved with it, so the entry counts toward its domain's limit across restarts.
  */
-type WaitingEntry = { payTo: string; domain: string; confirmed: boolean; payers: Payers; paid: bigint; lastPaid: number; versions: WaitingVersion[] };
+type WaitingEntry = { payTo: string; origin: string; domain: string; confirmed: boolean; payers: Payers; paid: bigint; lastPaid: number; versions: WaitingVersion[] };
 /** A payment whose listing is being checked. */
 type ListingCheck = object;
 /**
@@ -143,7 +148,7 @@ type ListingCheck = object;
  * while the payments for it that were being checked then (`awaiting`) are still checked.
  */
 type Forgotten = { row: WaitingEntry; expiresAt: number; awaiting: Set<ListingCheck> };
-type StoredVersion = Omit<WaitingVersion, "fingerprint"> & { schemesPaid?: Record<string, number> };
+type StoredVersion = Omit<WaitingVersion, "fingerprint"> & { fingerprint?: unknown; schemesPaid?: Record<string, number> };
 type Stored = DiscoveryEntry & {
   payers?: unknown; payments?: unknown; paid?: unknown; score?: unknown; scoreAt?: unknown; schemesPaid?: unknown;
   alternatives?: StoredVersion[];
@@ -189,7 +194,19 @@ function withoutPayMethod(a: PaymentRequirements): PaymentRequirements {
  */
 function fingerprint(e: DiscoveryEntry, merchantVerified: boolean): string {
   const a = e.accepts[0];
-  return canonical({ ...e, lastUpdated: undefined, accepts: a ? [withoutPayMethod(a)] : e.accepts }, !merchantVerified);
+  // Hashed, so a version's score can be saved without its details.
+  return createHash("sha256")
+    .update(canonical({ ...e, lastUpdated: undefined, accepts: a ? [withoutPayMethod(a)] : e.accepts }, !merchantVerified))
+    .digest("hex");
+}
+const FINGERPRINT = /^[0-9a-f]{64}$/;
+
+/** A route's resource and payTo, from its key: `<method> <resource> <network> <payTo>`. */
+function routeOf(key: string) {
+  const [method, resource, network, payTo, ...rest] = key.split(" ");
+  if (rest.length || !method || !network || !resource || !isSafePublicHttpsUrl(resource) ||
+      resource.length > CATALOG_LIMITS.maxUrlChars || !payTo || !/^0x[0-9a-f]{40}$/.test(payTo)) return undefined;
+  return { resource, payTo };
 }
 
 /** When each scheme listed for a version was last paid, in ms. */
@@ -406,8 +423,9 @@ export class Catalog {
           if (!sameSchemeTimes(schemes, storedSchemes)) rewritten = true;
           this.schemesPaid.set(k, schemes);
           const { versions, adjusted } = loadVersions(k, alternatives, now, CATALOG_LIMITS.maxAlternatives, this.merchantVerified, fp);
-          const restored = versions.map((v) => ({ ...v, schemesPaid: loadSchemeTimes(v.entry, v.schemesPaid, false) }));
-          if (adjusted || restored.some((v, i) => !sameSchemeTimes(v.schemesPaid, versions[i]!.schemesPaid))) rewritten = true;
+          // A version saved without its details has no listed schemes to keep times for.
+          const restored = versions.map((v) => ({ ...v, schemesPaid: v.entry ? loadSchemeTimes(v.entry, v.schemesPaid, false) : new Map<string, number>() }));
+          if (adjusted || restored.some((v, i) => v.entry && !sameSchemeTimes(v.schemesPaid, versions[i]!.schemesPaid))) rewritten = true;
           this.keepAlternatives(k, restored, now);
         }
         // Written back as loading keeps it: the earlier format (a list of addresses), a payer the limits drop
@@ -485,7 +503,7 @@ export class Catalog {
       this.expire();
       const origins = new Set<string>();
       for (const entry of this.entries.values()) origins.add(originOf(entry.resource));
-      for (const row of this.pending.values()) origins.add(originOf(row.versions[0]!.entry.resource));
+      for (const row of this.pending.values()) origins.add(row.origin);
       const expiring: { origin: string; expiresAt: number }[] = [];
       const retries: string[] = [];
       for (const origin of origins) {
@@ -540,7 +558,7 @@ export class Catalog {
     // for routes whose host has not answered yet.
     const waiting: string[] = [];
     for (const [key, row] of this.pending) {
-      if (originOf(row.versions[0]!.entry.resource) === origin) {
+      if (row.origin === origin) {
         if (confirmed.has(row.payTo)) {
           // A new confirmation is saved, so the route still counts after a restart.
           if (!row.confirmed) changed = true;
@@ -781,7 +799,9 @@ export class Catalog {
     if (!mine) others.push((mine = { fingerprint: fp, score: 0, at: now, entry, schemesPaid: new Map() }));
     mine.score = this.decayed(mine, now) + amount;
     mine.at = now;
-    mine.entry = withEarlierSchemes(entry, mine.entry, mine.schemesPaid, now);
+    // A version restored without its details takes them from this payment.
+    const merged = withEarlierSchemes(entry, mine.entry ?? entry, mine.schemesPaid, now);
+    mine.entry = merged;
     const currentScore = this.decayed(current, now);
     if (mine.score > currentScore) {
       // This version takes over; the one it replaces keeps competing.
@@ -790,7 +810,7 @@ export class Catalog {
       this.served.set(key, { fingerprint: fp, score: mine.score, at: now });
       this.schemesPaid.set(key, mine.schemesPaid);
       this.keepAlternatives(key, others, now);
-      return { shown: mine.entry, served: true };
+      return { shown: merged, served: true };
     }
     this.served.set(key, { ...current, score: currentScore, at: now });
     this.keepAlternatives(key, others, now);
@@ -817,7 +837,7 @@ export class Catalog {
     this.pending.delete(key);
     this.forgotten.delete(key);
     // With origin control a sale is recorded only once the origin has confirmed its payTo.
-    const row = { payTo, domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers, paid, lastPaid: now, versions };
+    const row = { payTo, origin: originOf(entry.resource), domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers, paid, lastPaid: now, versions };
     this.pending.set(key, row);
     this.trimPending(key);
     this.changed();
@@ -899,7 +919,7 @@ export class Catalog {
     if (!entry || !served) return undefined;
     const lastPaid = Date.parse(entry.lastUpdated);
     const versions = [{ ...served, entry }, ...(this.alternatives.get(key) ?? []).map(({ schemesPaid: _, ...v }) => v)];
-    const listed = { payTo: entry.accepts[0]!.payTo.toLowerCase(), domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers: this.payers.get(key)!, paid: this.paid.get(key)!, lastPaid, versions };
+    const listed = { payTo: entry.accepts[0]!.payTo.toLowerCase(), origin: originOf(entry.resource), domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers: this.payers.get(key)!, paid: this.paid.get(key)!, lastPaid, versions };
     return { row: listed, expiresAt: lastPaid + CATALOG_LIMITS.maxAgeMs };
   }
 
@@ -908,13 +928,15 @@ export class Catalog {
     let adjusted = false;
     const waiting = new Map<string, WaitingEntry>();
     for (const row of stored) {
-      if (!row || typeof row.key !== "string" || !finiteTime(row.lastPaid) || this.entries.has(row.key)) continue;
+      const route = typeof row?.key === "string" ? routeOf(row.key) : undefined;
+      if (!route || !finiteTime(row.lastPaid) || this.entries.has(row.key)) continue;
       const lastPaid = Math.min(row.lastPaid, now);
       if (lastPaid < now - CATALOG_LIMITS.staleMs) continue;
       const { versions, adjusted: versionsAdjusted } = loadVersions(row.key, row.versions, lastPaid, CATALOG_LIMITS.maxAlternatives + 1, this.merchantVerified);
       if (!versions.length) continue;
       if (lastPaid !== row.lastPaid || versionsAdjusted) adjusted = true;
-      const payTo = versions[0]!.entry.accepts[0]!.payTo.toLowerCase();
+      // The route comes from its key, so a route saved without the details of its versions keeps its limits.
+      const { resource, payTo } = route;
       const payers = loadPayers(row.payers);
       // A self-payment adds no strength, so it is not remembered here either.
       payers.delete(payTo);
@@ -923,7 +945,7 @@ export class Catalog {
       if (!sameStrength(payers, paid, row.payers, row.paid)) adjusted = true;
       // Only a confirmation is saved, as `true`; any other value reads as none and is rewritten.
       if (row.confirmed !== undefined && row.confirmed !== true) adjusted = true;
-      waiting.set(row.key, { payTo, domain: domainOf(versions[0]!.entry.resource), confirmed: row.confirmed === true, payers, paid, lastPaid, versions });
+      waiting.set(row.key, { payTo, origin: originOf(resource), domain: domainOf(resource), confirmed: row.confirmed === true, payers, paid, lastPaid, versions });
     }
     this.replayPending([...waiting].sort(([, a], [, b]) => a.lastPaid - b.lastPaid));
     return adjusted || this.pending.size !== stored.length;
@@ -1143,8 +1165,8 @@ export class Catalog {
     const entries: CatalogSnapshot["entries"] = [];
     for (const [k, e] of this.entries) {
       const v = this.served.get(k);
-      const alternatives = this.alternatives.get(k)?.map(({ score, at, entry, schemesPaid }) =>
-        ({ score, at, entry, schemesPaid: Object.fromEntries(schemesPaid) }));
+      const alternatives = this.alternatives.get(k)?.map(({ fingerprint, score, at, entry, schemesPaid }) =>
+        ({ score, at, fingerprint, entry, schemesPaid: entry ? Object.fromEntries(schemesPaid) : undefined }));
       entries.push({
         key: k,
         domain: alternatives?.length ? this.domains.get(k) : undefined,
@@ -1159,7 +1181,7 @@ export class Catalog {
       domain: row.domain,
       row: {
         key, payers: row.payers, paid: String(row.paid), lastPaid: row.lastPaid, confirmed: row.confirmed || undefined,
-        versions: row.versions.map(({ score, at, entry }) => ({ score, at, entry })),
+        versions: row.versions.map(({ fingerprint, score, at, entry }) => ({ score, at, fingerprint, entry })),
       },
     })).reverse();
     return { entries, pending, merchantVerified: this.merchantVerified };
@@ -1242,12 +1264,21 @@ function prepareListing(payload: ListingDeclaration, requirements: PaymentRequir
 }
 
 function loadVersions(key: string, stored: unknown, now: number, limit: number, merchantVerified: boolean, served?: string) {
-  const versions: (WaitingVersion & Pick<StoredVersion, "schemesPaid">)[] = [];
+  const versions: (WaitingVersion & { schemesPaid?: Record<string, number> })[] = [];
   if (!Array.isArray(stored)) return { versions, adjusted: stored !== undefined };
   let adjusted = false;
   for (const raw of stored) {
     if (versions.length >= limit) break;
-    if (!raw?.entry || !finiteTime(raw.score) || !finiteTime(raw.at)) continue;
+    if (!finiteTime(raw?.score) || !finiteTime(raw.at)) continue;
+    if (raw.entry === undefined) {
+      // Saved without its details, over the disk budget: its score competes until a payment brings them again.
+      const fp = raw.fingerprint;
+      if (typeof fp !== "string" || !FINGERPRINT.test(fp) || fp === served || versions.some((v) => v.fingerprint === fp)) continue;
+      const at = Math.min(raw.at, now);
+      if (at !== raw.at) adjusted = true;
+      versions.push({ fingerprint: fp, score: raw.score, at });
+      continue;
+    }
     try {
       const entry = normalize(raw.entry);
       const accept = entry?.accepts[0];
