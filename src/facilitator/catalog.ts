@@ -1,8 +1,9 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, open, rm } from "node:fs/promises";
+import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { open, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { NETWORK, SCHEME } from "../constants.js";
 import { isSafePublicHttpsUrl } from "./public-url.js";
+import { CATALOG_COMPETITION_BYTES, competitionExceedsBudget, writeCatalogSnapshot, writeCatalogSnapshotInWorker, type CatalogSnapshot } from "./catalog-snapshot.js";
 import { ORIGIN_SWEEP_INTERVAL_MS, OriginVerifier, domainOf, originEndpoint, originOf } from "./origin-verifier.js";
 import { logMessage, logToStderr } from "../decode.js";
 import { SettleDeadlineError, withDeadline } from "../userop.js";
@@ -300,6 +301,8 @@ export class Catalog {
   private readonly entries = new Map<string, DiscoveryEntry>();
   /** Lowercased search text per entry, built once when the entry is stored. */
   private readonly haystacks = new Map<string, string>();
+  /** Each entry's `domainOf`, found once, so a save does not parse every resource again. */
+  private readonly domains = new Map<string, string>();
   /** Payers seen per entry: its strength across a catalog without origin control. */
   private readonly payers = new Map<string, Payers>();
   /** USDC (atomic units) paid for each entry by payers other than its payTo: its strength within the payTo. */
@@ -345,8 +348,11 @@ export class Catalog {
     // rather than stopping every start.
     let loaded: [string, Stored][];
     let pending: unknown;
+    let couldExceedCompetitionBudget: boolean;
     try {
-      const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+      const contents = readFileSync(path, "utf8");
+      couldExceedCompetitionBudget = contents.length * 3 > CATALOG_COMPETITION_BYTES;
+      const parsed: unknown = JSON.parse(contents);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("the catalog file is not a JSON object");
       const { pending: waiting, merchantVerified, ...entries } = parsed as Record<string, unknown>;
       this.merchantVerified = merchantVerified === true;
@@ -440,6 +446,9 @@ export class Catalog {
         this.log({ event: "catalog_save_failed", error: logMessage(e) });
         this.scheduleSave();
       }
+    } else if (couldExceedCompetitionBudget && competitionExceedsBudget(pending, loaded.map(([, row]) => row))) {
+      // An unchanged legacy catalog still needs one bounded save, even if it receives no new payments.
+      this.changed();
     }
   }
 
@@ -932,6 +941,8 @@ export class Catalog {
   private put(key: string, entry: DiscoveryEntry, payers: Payers, paid: bigint) {
     this.entries.set(key, entry);
     this.haystacks.set(key, haystack(entry));
+    // The key holds the resource, so its domain never changes.
+    if (!this.domains.has(key)) this.domains.set(key, domainOf(entry.resource));
     this.payers.set(key, payers);
     this.paid.set(key, paid);
   }
@@ -939,6 +950,7 @@ export class Catalog {
   private remove(key: string) {
     this.entries.delete(key);
     this.haystacks.delete(key);
+    this.domains.delete(key);
     this.payers.delete(key);
     this.paid.delete(key);
     this.served.delete(key);
@@ -1072,15 +1084,8 @@ export class Catalog {
     this.saveTimer = undefined;
     if (!this.path || this.written === this.generation) return;
     const generation = this.generation;
-    mkdirSync(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.sync.tmp`;
-    const fd = openSync(tmp, "w");
-    try {
-      writeFileSync(fd, this.serialize());
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    writeCatalogSnapshot(tmp, this.snapshot());
     renameSync(tmp, this.path);
     syncDir(this.path);
     this.written = generation;
@@ -1107,18 +1112,12 @@ export class Catalog {
     this.writing = true;
     // The snapshot and its generation are taken together, before any await.
     const generation = this.generation;
-    const json = this.serialize();
     const tmp = `${this.path}.${generation}.tmp`;
     try {
-      await mkdir(dirname(this.path), { recursive: true });
-      // Synced before the rename, so a power loss leaves either the old file or the new one.
-      const file = await open(tmp, "w");
-      try {
-        await file.writeFile(json);
-        await file.sync();
-      } finally {
-        await file.close();
-      }
+      await writeCatalogSnapshotInWorker(tmp, this.snapshot(), {
+        // Logged when it fires, because the save fails only once the worker stops, which on a hung volume waits for the disk.
+        onTimeout: (e) => this.log({ event: "catalog_save_timeout", error: logMessage(e) }),
+      });
       // The check and the rename run in one synchronous step, so a flush() (at shutdown) can never land
       // between them, and an older snapshot can never replace a newer one.
       if (generation > this.written) {
@@ -1139,22 +1138,31 @@ export class Catalog {
     }
   }
 
-  private serialize(): string {
-    const out: Record<string, Stored> = {};
+  /** Taken in one synchronous step. Payer maps are shared, not copied: the catalog replaces them (`addPayer`). */
+  private snapshot(): CatalogSnapshot {
+    const entries: CatalogSnapshot["entries"] = [];
     for (const [k, e] of this.entries) {
       const v = this.served.get(k);
       const alternatives = this.alternatives.get(k)?.map(({ score, at, entry, schemesPaid }) =>
         ({ score, at, entry, schemesPaid: Object.fromEntries(schemesPaid) }));
-      out[k] = {
-        ...e, payers: Object.fromEntries(this.payers.get(k) ?? []), paid: String(this.paid.get(k) ?? 0n),
-        score: v?.score ?? 0, scoreAt: v?.at ?? 0, schemesPaid: Object.fromEntries(this.schemesPaid.get(k) ?? []), alternatives,
-      };
+      entries.push({
+        key: k,
+        domain: alternatives?.length ? this.domains.get(k) : undefined,
+        entry: {
+          ...e, payers: this.payers.get(k) ?? new Map(), paid: String(this.paid.get(k) ?? 0n),
+          score: v?.score ?? 0, scoreAt: v?.at ?? 0, schemesPaid: Object.fromEntries(this.schemesPaid.get(k) ?? []),
+        },
+        alternatives,
+      });
     }
     const pending = Array.from(this.pending, ([key, row]) => ({
-      key, payers: Object.fromEntries(row.payers), paid: String(row.paid), lastPaid: row.lastPaid, confirmed: row.confirmed || undefined,
-      versions: row.versions.map(({ score, at, entry }) => ({ score, at, entry })),
-    }));
-    return JSON.stringify({ ...out, pending: pending.length ? pending : undefined, merchantVerified: this.merchantVerified || undefined });
+      domain: row.domain,
+      row: {
+        key, payers: row.payers, paid: String(row.paid), lastPaid: row.lastPaid, confirmed: row.confirmed || undefined,
+        versions: row.versions.map(({ score, at, entry }) => ({ score, at, entry })),
+      },
+    })).reverse();
+    return { entries, pending, merchantVerified: this.merchantVerified };
   }
 }
 
@@ -1289,7 +1297,10 @@ function strengthOf(payers: Payers | undefined): number {
   return n;
 }
 
-/** `payers` plus one payment by `who`, within the limits; a new map, so a refused record changes nothing stored. */
+/**
+ * `payers` plus one payment by `who`, within the limits; a new map, so a refused record changes nothing stored, and
+ * a background save can share stored maps.
+ */
 function addPayer(payers: Payers, who: string | undefined): Payers {
   const out = new Map(payers);
   if (!who) return out;

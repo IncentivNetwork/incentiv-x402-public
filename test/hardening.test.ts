@@ -15,10 +15,12 @@ import { decodePaymentRequiredHeader, encodePaymentRequiredHeader, encodePayment
 import { x402ResourceServer } from "@x402/core/server";
 import { paymentMiddleware } from "@x402/express";
 import { spawn } from "node:child_process";
+import { Worker } from "node:worker_threads";
 import express from "express";
 import { createFacilitatorApp, rateKey } from "../src/facilitator/app.js";
 import { OriginVerifier, domainOf, originOf, parseOriginDocument, readOrigin, resolveOriginEndpoint } from "../src/facilitator/origin-verifier.js";
 import { Catalog, CATALOG_LIMITS, QueryTooLongError, createMerchantListingExtension } from "../src/facilitator/catalog.js";
+import { CATALOG_SNAPSHOT_TIMEOUT_MS } from "../src/facilitator/catalog-snapshot.js";
 import { ERC1271_GAS, LISTING_CHECK_MS, LISTING_HEADER_BYTES, LISTING_MAX_PENDING_SIGNATURES, LISTING_SIGN_MS, listingDigest, listingTypedData } from "../src/facilitator/merchant-listing.js";
 import { CLAIM_TTL_MS, FileStore, MemoryStore, NONCE_USED_GRACE_MS, RESULT_TTL_MS } from "../src/facilitator/store.js";
 import { claimSubmission } from "../src/facilitator/claim-recovery.js";
@@ -247,6 +249,36 @@ test("catalog writes happen in the background and flush() writes whatever is pen
   c.flush();
   const reloaded = new Catalog(path);
   assert.equal(reloaded.list({}).pagination.total, 2);
+});
+
+test("an older catalog worker snapshot cannot overwrite a synchronous flush", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-save-generation-");
+  const catalog = open(Date.now);
+  catalog.record(payload("https://api.example.com/first") as never, req());
+  const background = (catalog as unknown as { writeInBackground(): Promise<void> }).writeInBackground();
+  catalog.record(payload("https://api.example.com/second") as never, req());
+  catalog.flush();
+  await background;
+  assert.equal(Object.keys(JSON.parse(readFileSync(path, "utf8"))).length, 2);
+});
+
+test("a background save writes the payers each route had when the save started", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-save-payers-", { maxEntriesPerPayTo: 33 });
+  const catalog = open(Date.now);
+  // The 33rd listing goes to the worker in a later batch than the first 32, and the waiting route after them.
+  const url = (i: number) => `https://api.example.com/${i}`;
+  for (let i = 0; i < 33; i++) catalog.record(payload(url(i)) as never, { ...req(), amount: "10" }, undefined, addr(1));
+  const waiting = "https://api.example.com/waiting";
+  assert.equal(catalog.record(payload(waiting) as never, req(), undefined, addr(1)).status, "rejected");
+  const background = (catalog as unknown as { writeInBackground(): Promise<void> }).writeInBackground();
+  // Paid while the snapshot is still being sent to the worker.
+  assert.equal(catalog.record(payload(url(32)) as never, { ...req(), amount: "10" }, undefined, addr(2)).status, "success");
+  assert.equal(catalog.record(payload(waiting) as never, req(), undefined, addr(2)).status, "rejected");
+  await background;
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  const [, listed] = Object.entries(saved).find(([key]) => key.startsWith(`GET ${url(32)} `))!;
+  assert.deepEqual((listed as { payers: unknown }).payers, { [addr(1)]: 1 });
+  assert.deepEqual(saved.pending[0].payers, { [addr(1)]: 1 });
 });
 
 test("the whole entry has a size budget, and only the known requirements fields are listed", () => {
@@ -1570,6 +1602,31 @@ test("failed catalog writes back off, and are logged through the catalog's log",
   clearTimeout((c as unknown as { saveTimer?: NodeJS.Timeout }).saveTimer);
 });
 
+test("a background catalog save that times out is logged before its worker has stopped", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-save-timeout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const logged: Record<string, unknown>[] = [];
+  const c = new Catalog(join(dir, "catalog.json"), Date.now, (l) => logged.push(l));
+  c.record(payload("https://api.example.com/a") as never, req());
+  // The save below is the only one: the timer stays set, so none is scheduled after it.
+  clearTimeout((c as unknown as { saveTimer?: NodeJS.Timeout }).saveTimer);
+  // A worker blocked in a disk call stops only when the call returns, so its stop is held here.
+  let stop!: () => void;
+  const stopping = new Promise<void>((resolve) => { stop = resolve; });
+  const terminate = Worker.prototype.terminate;
+  t.mock.method(Worker.prototype, "terminate", async function (this: Worker) {
+    await stopping;
+    return terminate.call(this);
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const saving = (c as unknown as { writeInBackground(): Promise<void> }).writeInBackground();
+  t.mock.timers.tick(CATALOG_SNAPSHOT_TIMEOUT_MS);
+  assert.deepEqual(logged, [{ event: "catalog_save_timeout", error: `Catalog snapshot worker did not finish in ${CATALOG_SNAPSHOT_TIMEOUT_MS} ms` }]);
+  stop();
+  await saving;
+  assert.deepEqual(logged.map((l: Record<string, unknown>) => [l.event, l.retryInMs]), [["catalog_save_timeout", undefined], ["catalog_save_failed", 4_000]]);
+});
+
 test("a revert reason is logged in full and returned cleaned and capped", () => {
   const logged: Record<string, unknown>[] = [];
   const s = new IncentivUserOpFacilitatorScheme({ log: (l) => logged.push(l) });
@@ -2408,6 +2465,75 @@ const catalogOnDisk = (t: TestContext, prefix: string, limits: Partial<typeof CA
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   return { path, open: (clock: () => number) => { const c = new Catalog(path, clock); opened.push(c); return c; } };
 };
+
+test("startup schedules a bounded save for an unchanged legacy catalog with oversized competition, shared across domains", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-legacy-competition-", { maxEntriesPerPayTo: 1 });
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const catalog = open(() => now);
+  const discovery = bazaar();
+  discovery.info.output = { type: "json", example: { large: "界".repeat(3_000) } };
+  catalog.record(payload("https://api.example.com/incumbent") as never, { ...req(), amount: "10" }, undefined, addr(1));
+  assert.equal(catalog.record(payload("https://api.example.com/waiting", discovery) as never, req(), undefined, addr(2)).status,
+    "rejected");
+  catalog.flush();
+  const legacy = JSON.parse(readFileSync(path, "utf8"));
+  const [waiting] = legacy.pending;
+  legacy.pending = Array.from({ length: 1_000 }, (_, i) => {
+    const payTo = addr(1000 + i);
+    // The least recently paid row is the only one on its domain, so only a turn per domain keeps it on disk.
+    const resource = i === 0 ? "https://other.example/waiting-0" : `https://api.example.com/waiting-${i}`;
+    const [{ entry }] = waiting.versions;
+    return { ...waiting, key: `GET ${resource} eip155:24101 ${payTo}`, versions: [{
+      ...waiting.versions[0],
+      entry: { ...entry, resource, accepts: [{ ...entry.accepts[0], payTo }] },
+    }] };
+  });
+  writeFileSync(path, JSON.stringify(legacy));
+  const originalBytes = statSync(path).size;
+  assert.ok(originalBytes > 8 * 1024 * 1024);
+  const loaded = open(() => now);
+  assert.equal(statSync(path).size, originalBytes, "startup does not rewrite the snapshot synchronously");
+  assert.equal(loaded.list({}).pagination.total, 1);
+  await (loaded as unknown as { writeInBackground(): Promise<void> }).writeInBackground();
+  const compacted = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(compacted.pending.length < legacy.pending.length, true);
+  assert.ok(compacted.pending.some((row: { key: string }) => row.key === legacy.pending[0].key), "the other domain keeps its turn");
+  assert.deepEqual(Object.keys(compacted).filter((key) => key !== "pending"), Object.keys(legacy).filter((key) => key !== "pending"));
+});
+
+test("a bounded save gives the competing versions on each domain a turn", async (t) => {
+  const { path, open } = catalogOnDisk(t, "x402-competing-domains-");
+  const now = Date.parse("2026-11-20T00:00:00Z");
+  const catalog = open(() => now);
+  const discovery = bazaar();
+  discovery.info.output = { type: "json", example: { large: "界".repeat(3_000) } };
+  catalog.record(payload("https://api.example.com/listed") as never, { ...req(), amount: "10" }, undefined, addr(1));
+  assert.equal(catalog.record(payload("https://api.example.com/listed", discovery) as never, req(), undefined, addr(2)).status,
+    "rejected");
+  catalog.flush();
+  type Listed = { accepts: object[] };
+  const [listing] = Object.values(JSON.parse(readFileSync(path, "utf8"))) as (Listed & { alternatives: { entry: Listed }[] })[];
+  assert.equal(listing!.alternatives.length, 1);
+  const at = (resource: string, payTo: string) => {
+    const move = (entry: Listed) => ({ ...entry, resource, accepts: entry.accepts.map((a) => ({ ...a, payTo })) });
+    const alternatives = listing!.alternatives.map((version) => ({ ...version, entry: move(version.entry) }));
+    return [`GET ${resource} eip155:24101 ${payTo}`, { ...move(listing!), alternatives }] as const;
+  };
+  // The last listing is the only one on its domain, so only a turn per domain keeps its competing version on disk.
+  const other = at("https://other.example/listed", addr(3000));
+  writeFileSync(path, JSON.stringify(Object.fromEntries([
+    ...Array.from({ length: 1_000 }, (_, i) => at(`https://api.example.com/listed-${i}`, addr(1000 + i))),
+    other,
+  ])));
+  assert.ok(statSync(path).size > 8 * 1024 * 1024);
+  const loaded = open(() => now);
+  assert.equal(loaded.list({}).pagination.total, 1_001);
+  await (loaded as unknown as { writeInBackground(): Promise<void> }).writeInBackground();
+  const compacted = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(Object.keys(compacted).length, 1_001);
+  assert.ok(Object.values(compacted).some((entry) => !(entry as { alternatives?: unknown }).alternatives), "the budget dropped some");
+  assert.equal(compacted[other[0]].alternatives.length, 1, "the other domain keeps its turn");
+});
 
 test("a refused entry and its competing version scores survive restarts", (t) => {
   const { open } = catalogOnDisk(t, "x402-waiting-");

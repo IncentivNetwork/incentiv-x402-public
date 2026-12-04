@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
+import {
+  CATALOG_COMPETITION_BYTES,
+  writeCatalogSnapshot,
+  writeCatalogSnapshotInWorker,
+  type CatalogSnapshot,
+} from "../src/facilitator/catalog-snapshot.js";
+
+test("synchronous and background snapshots cap UTF-8 competition without dropping served rows", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-snapshot-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const syncPath = join(dir, "sync.json");
+  const paid = { description: "界".repeat(4_000) };
+  const waiting = Array.from({ length: 800 }, (_, key) => ({ key, versions: [{ entry: paid }] }));
+  const snapshot: CatalogSnapshot = {
+    entries: [{ key: "GET https://example.com/", entry: { resource: "https://example.com/" }, alternatives: [paid] }],
+    pending: waiting.toReversed().map((row) => ({ domain: "example.com", row })),
+    merchantVerified: true,
+  };
+  await writeCatalogSnapshotInWorker(path, snapshot);
+  writeCatalogSnapshot(syncPath, snapshot);
+  assert.deepEqual(readFileSync(path), readFileSync(syncPath));
+
+  const { pending, ...served } = JSON.parse(readFileSync(path, "utf8"));
+  const key = snapshot.entries[0]!.key;
+  assert.equal(served[key].resource, "https://example.com/");
+  assert.equal(served.merchantVerified, true);
+  assert.ok(pending.length < waiting.length, "some waiting rows exceeded the disk budget");
+  assert.deepEqual(pending, waiting.slice(-pending.length), "newest waiting rows are kept in their original order");
+  const baseline = JSON.stringify({ [key]: snapshot.entries[0]!.entry, merchantVerified: true });
+  assert.ok(statSync(path).size - Buffer.byteLength(baseline) <= CATALOG_COMPETITION_BYTES);
+});
+
+test("recent waiting routes cannot crowd out other domains or alternate versions from the disk budget", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-fairness-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const version = { entry: { description: "界".repeat(4_000) } };
+  const versions = [1, 2, 3].map((score) => ({ ...version, score }));
+  const pending: CatalogSnapshot["pending"] = Array.from({ length: 250 }, (_, key) => ({
+    domain: `busy-${Math.floor(key / 50)}.example`,
+    row: { key, versions },
+  }));
+  const quiet = { key: "quiet", versions: [version] };
+  pending.push({ domain: "quiet.example", row: quiet });
+  await writeCatalogSnapshotInWorker(path, {
+    entries: [{ key: "served", domain: "quiet.example", entry: { resource: "https://quiet.example" }, alternatives: [version] }],
+    pending,
+    merchantVerified: true,
+  });
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  assert.ok(saved.pending.length < pending.length);
+  assert.deepEqual(saved.pending[0], quiet);
+  assert.deepEqual(saved.served.alternatives, [version]);
+  assert.ok(statSync(path).size - Buffer.byteLength(JSON.stringify({
+    served: { resource: "https://quiet.example" }, merchantVerified: true,
+  })) <= CATALOG_COMPETITION_BYTES);
+});
+
+test("an alternate version takes its turn before later waiting routes fill the disk budget", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-turns-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  // A row takes its JSON and a comma; the budget also holds the pending field around the rows.
+  const row = (key: string, bytes: number) => {
+    const versions = (description: string) => [{ score: 1, entry: { description } }];
+    return { key, versions: versions("a".repeat(bytes - Buffer.byteLength(JSON.stringify({ key, versions: versions("") })) - 1)) };
+  };
+  const budget = CATALOG_COMPETITION_BYTES - ',"pending":[]'.length;
+  const first = row("first", 4 * 1024 * 1024);
+  // Taken before the alternate, the second row would leave it one byte.
+  const second = row("second", budget - 4 * 1024 * 1024 - 1);
+  const alternatives = [{ score: 1, entry: { description: "alternate" } }];
+  writeCatalogSnapshot(path, {
+    entries: [{ key: "serving", entry: {}, alternatives }],
+    pending: [{ domain: "waiting.example", row: first }, { domain: "waiting.example", row: second }],
+    merchantVerified: false,
+  });
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  assert.deepEqual(saved.serving.alternatives, alternatives);
+  assert.deepEqual(saved.pending, [first]);
+  assert.ok(statSync(path).size - Buffer.byteLength('{"serving":{}}') <= CATALOG_COMPETITION_BYTES);
+});
+
+test("snapshots retain alternate versions when the competition fits", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-alternative-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const entry = { resource: "https://example.com/" };
+  const alternatives = [{ entry, score: 1 }];
+  writeCatalogSnapshot(path, { entries: [{ key: "listing", entry, alternatives }], pending: [], merchantVerified: false });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { listing: { ...entry, alternatives } });
+});
+
+test("a snapshot keeps the strongest alternate when the budget cannot fit both versions", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-partial-alternatives-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const strongest = { score: 20, entry: { description: "s".repeat(100) } };
+  const weaker = { score: 10, entry: { description: "w".repeat(100) } };
+  const waiting = { key: "waiting", listing: "a".repeat(CATALOG_COMPETITION_BYTES - 220) };
+  writeCatalogSnapshot(path, {
+    entries: [{ key: "serving", entry: {}, alternatives: [strongest, weaker] }],
+    pending: [{ domain: "waiting.example", row: waiting }],
+    merchantVerified: false,
+  });
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(saved.pending.length, 1);
+  assert.deepEqual(saved.serving.alternatives, [strongest]);
+  assert.ok(statSync(path).size - Buffer.byteLength('{"serving":{}}') <= CATALOG_COMPETITION_BYTES);
+});
+
+test("a smaller alternate survives when the stronger version cannot fit in the remaining budget", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-smaller-alternate-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const strongest = { score: 20, entry: { description: "s".repeat(400) } };
+  const smaller = { score: 10, entry: { description: "small" } };
+  const waiting = { key: "waiting", listing: "a".repeat(CATALOG_COMPETITION_BYTES - 220) };
+  writeCatalogSnapshot(path, {
+    entries: [{ key: "serving", entry: {}, alternatives: [strongest, smaller] }],
+    pending: [{ domain: "waiting.example", row: waiting }],
+    merchantVerified: false,
+  });
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  assert.deepEqual(saved.serving.alternatives, [smaller]);
+  assert.ok(statSync(path).size - Buffer.byteLength('{"serving":{}}') <= CATALOG_COMPETITION_BYTES);
+});
+
+test("a snapshot stays valid JSON when an empty entry keeps alternate versions", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-empty-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const alternatives = [{ score: 1 }];
+  writeCatalogSnapshot(path, { entries: [{ key: "listing", entry: {}, alternatives }], pending: [], merchantVerified: false });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { listing: { alternatives } });
+});
+
+test("a catalog worker that does not finish in time is reported at once, and the save fails once it has stopped", { timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-timeout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  // A worker blocked in a disk call stops only when the call returns, so its stop is held here.
+  let stop!: () => void;
+  const stopping = new Promise<void>((resolve) => { stop = resolve; });
+  const terminate = Worker.prototype.terminate;
+  t.mock.method(Worker.prototype, "terminate", async function (this: Worker) {
+    await stopping;
+    return terminate.call(this);
+  });
+  let report!: (error: Error) => void;
+  const reported = new Promise<Error>((resolve) => { report = resolve; });
+  let failed = false;
+  const saving = writeCatalogSnapshotInWorker(join(dir, "catalog.json"), { entries: [], pending: [], merchantVerified: false }, {
+    timeoutMs: 1,
+    onTimeout: report,
+  });
+  void saving.catch(() => { failed = true; });
+  const error = await reported;
+  assert.match(error.message, /did not finish in 1 ms/);
+  await setImmediate();
+  assert.equal(failed, false, "the save keeps its slot until the worker has stopped");
+  stop();
+  await assert.rejects(saving, (e) => e === error);
+});
+
+test("a catalog worker that does not finish in time fails the save even when reporting it throws", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-timeout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  await assert.rejects(
+    writeCatalogSnapshotInWorker(join(dir, "catalog.json"), { entries: [], pending: [], merchantVerified: false }, {
+      timeoutMs: 1,
+      onTimeout: () => { throw new Error("the log is down"); },
+    }),
+    /did not finish in 1 ms/,
+  );
+});
+
+test("a catalog worker saves when started from an inline Node module or with process-wide Node options", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-catalog-inline-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const path = join(dir, "catalog.json");
+  const module = new URL("../src/facilitator/catalog-snapshot.ts", import.meta.url).href;
+  const script = `import { writeCatalogSnapshotInWorker } from ${JSON.stringify(module)};
+    await writeCatalogSnapshotInWorker(${JSON.stringify(path)}, { entries: [], pending: [], merchantVerified: false });`;
+  const file = join(dir, "save.mts");
+  writeFileSync(file, script);
+  // A worker given an explicit list refuses process-wide options such as --max-old-space-size.
+  const runs = [
+    { args: ["--input-type=module"] },
+    { args: ["--input-type", "module"] },
+    { args: ["--max-old-space-size=256", "--input-type=module"] },
+    { args: ["--max-old-space-size=256", file], input: "" },
+    { args: [], nodeOptions: "--input-type=module --max-old-space-size=256" },
+  ];
+  for (const { args, input = script, nodeOptions } of runs) {
+    rmSync(path, { force: true });
+    const env = nodeOptions ? { ...process.env, NODE_OPTIONS: nodeOptions } : process.env;
+    // A cold start with tsx takes seconds while other test files run; the limit only stops a hung child.
+    execFileSync(process.execPath, ["--import", "tsx", ...args], { input, env, timeout: 60_000 });
+    assert.equal(readFileSync(path, "utf8"), "{}");
+  }
+});
