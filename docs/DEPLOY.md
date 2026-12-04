@@ -9,6 +9,8 @@ The facilitator keeps three things in memory: which payments are being settled, 
 ## Build and run
 
 ```bash
+git clone https://github.com/IncentivNetwork/incentiv-x402-public
+cd incentiv-x402-public
 docker build -t incentiv-x402-facilitator .
 docker run -p 4020:4020 -v x402-data:/data incentiv-x402-facilitator
 ```
@@ -156,5 +158,5 @@ With discovery on, a resource is cataloged when a payment for it settles success
 ## After deploying
 
 1. Check `https://<your-host>/health` returns HTTP 200 with both `rpc` and `bundler` set to `ok`. Check `https://<your-host>/supported` lists the facilitator's schemes.
-2. Run `npm run e2e` against it with a funded test payer (point the merchant at the new facilitator URL).
+2. For a paid check, run `npm run e2e` from a checkout of the deployed commit with a funded test payer (see the README). It starts its own facilitator and merchant on localhost instead of calling the deployed instance, so it checks the release's code, not the deployment, and it spends real funds on Incentiv mainnet.
 3. Give merchants the seller quickstart in the README.
