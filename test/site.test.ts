@@ -22,7 +22,7 @@ async function serve() {
 test("the landing page and every docs page are served as HTML with a strict policy", async () => {
   const { base, close } = await serve();
   try {
-    for (const path of ["/", "/docs/", "/docs/sellers", "/docs/buyers", "/docs/api", "/docs/self-host"]) {
+    for (const path of ["/", "/docs/", "/docs/sellers", "/docs/buyers", "/docs/api"]) {
       const res = await fetch(base + path);
       assert.equal(res.status, 200, path);
       assert.match(res.headers.get("content-type") ?? "", /text\/html/, path);
@@ -42,12 +42,47 @@ test("the landing page and every docs page are served as HTML with a strict poli
 test("every local link on every page points to a page that exists", async () => {
   const { base, close } = await serve();
   try {
-    const pages = ["/", "/docs/", "/docs/sellers", "/docs/buyers", "/docs/api", "/docs/self-host"];
+    const pages = ["/", "/docs/", "/docs/sellers", "/docs/buyers", "/docs/api"];
     for (const page of pages) {
       const html = await (await fetch(base + page)).text();
       for (const [, href] of html.matchAll(/(?:href|src)="(\/[^"#]*)(?:#[^"]*)?"/g)) {
         const res = await fetch(base + href!);
         assert.equal(res.status, 200, `${page} links to ${href}`);
+      }
+    }
+  } finally {
+    await close();
+  }
+});
+
+test("the retired self-host guide redirects to the deployment guide", async () => {
+  const { base, close } = await serve();
+  try {
+    // The redirect carries the same policy and cache lifetime as every page.
+    const page = await fetch(base + "/docs/api");
+    const policy = ["content-security-policy", "x-content-type-options", "referrer-policy", "cache-control"];
+    for (const path of ["/docs/self-host", "/docs/self-host.html"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(base + path, { method, redirect: "manual" });
+        assert.equal(res.status, 301, `${method} ${path}`);
+        assert.equal(
+          res.headers.get("location"),
+          "https://github.com/IncentivNetwork/incentiv-x402-public/blob/main/docs/DEPLOY.md",
+          `${method} ${path}`,
+        );
+        for (const name of policy) {
+          assert.ok(page.headers.get(name), `the page sends ${name}`);
+          assert.equal(res.headers.get(name), page.headers.get(name), `${method} ${path}: ${name}`);
+        }
+        // The values themselves: no referrer to GitHub, and no browser keeps the redirect beyond five minutes.
+        assert.equal(res.headers.get("referrer-policy"), "no-referrer", `${method} ${path}`);
+        assert.equal(res.headers.get("cache-control"), "public, max-age=300", `${method} ${path}`);
+      }
+      // Other methods get the service's JSON 404, as on every page, not an answer of Express's own.
+      for (const method of ["OPTIONS", "POST"]) {
+        const res = await fetch(base + path, { method, redirect: "manual" });
+        assert.equal(res.status, 404, `${method} ${path}`);
+        assert.deepEqual(await res.json(), { error: "not_found" }, `${method} ${path}`);
       }
     }
   } finally {
