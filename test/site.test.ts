@@ -55,6 +55,25 @@ test("every local link on every page points to a page that exists", async () => 
   }
 });
 
+test("the retired self-host guide redirects to the deployment guide", async () => {
+  const { base, close } = await serve();
+  try {
+    for (const path of ["/docs/self-host", "/docs/self-host.html"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(base + path, { method, redirect: "manual" });
+        assert.equal(res.status, 301, `${method} ${path}`);
+        assert.equal(
+          res.headers.get("location"),
+          "https://github.com/IncentivNetwork/incentiv-x402-public/blob/main/docs/DEPLOY.md",
+          `${method} ${path}`,
+        );
+      }
+    }
+  } finally {
+    await close();
+  }
+});
+
 test("the API routes are not shadowed and unknown paths stay JSON 404", async () => {
   const { base, close } = await serve();
   try {
