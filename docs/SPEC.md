@@ -77,7 +77,7 @@ The payer is an externally owned account. It pays with a signed EIP-1559 transac
 4. `accessList` holds exactly one entry with no storage keys: the deadline marker. Its address is the bytes `78343032` ("x402"), then `validUntil` as a big-endian `uint64`, then 8 zero bytes. Because the access list is signed, so is the deadline.
 5. `nonce` is the sender's next confirmed nonce. A payer with a pending transaction waits until it is mined; the reference client refuses to sign until then.
 
-The payer is the address recovered from the signature.
+The payer is the address recovered from the signature. The signature's `s` is at most `secp256k1n / 2` (EIP-2), as the chain requires; a higher `s` is refused with `invalid_signature`.
 
 ### 3.4 Verification
 
