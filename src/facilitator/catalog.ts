@@ -6,7 +6,7 @@ import { NETWORK, SCHEME } from "../constants.js";
 import { isSafePublicHttpsUrl } from "./public-url.js";
 import { CATALOG_COMPETITION_BYTES, competitionExceedsBudget, writeCatalogSnapshot, writeCatalogSnapshotInWorker, type CatalogSnapshot } from "./catalog-snapshot.js";
 import { ORIGIN_SWEEP_INTERVAL_MS, OriginVerifier, domainOf, originEndpoint, originOf } from "./origin-verifier.js";
-import { logMessage, logToStderr } from "../decode.js";
+import { guardLog, logMessage, logToStderr } from "../decode.js";
 import { SettleDeadlineError, withDeadline } from "../userop.js";
 import { encodePaymentRequiredHeader } from "@x402/core/http";
 import type { PaymentPayload, PaymentRequirements, ResourceServerExtension } from "@x402/core/types";
@@ -345,13 +345,19 @@ export class Catalog {
   private written = 0;
   private writing = false;
   private saveDelayMs = SAVE_DELAY_MS;
+  private readonly log: CatalogLog;
 
-  /** `clock` is injectable for tests; it decides expiry on load, reads and writes. */
+  /**
+   * `clock` is injectable for tests; it decides expiry on load, reads and writes. `log` receives one JSON-ready record
+   * per notable event (default, also for `null`: JSON lines on stderr); its failures are dropped, as for the
+   * facilitator's `log`.
+   */
   constructor(
     private readonly path?: string,
     private readonly clock: () => number = Date.now,
-    private readonly log: CatalogLog = logToStderr,
+    log?: CatalogLog | null,
   ) {
+    this.log = guardLog(log ?? logToStderr);
     if (!path) return;
     // Temporary files left by a process that exited mid-write.
     try {

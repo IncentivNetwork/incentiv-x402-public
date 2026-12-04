@@ -7,7 +7,7 @@ import { ORIGIN_SWEEP_INTERVAL_MS } from "./origin-verifier.js";
 import { IncentivEoaTxFacilitatorScheme } from "../scheme/facilitator-eoa.js";
 import { IncentivUserOpFacilitatorScheme, type FacilitatorOptions } from "../scheme/facilitator.js";
 import { makeChain } from "../userop.js";
-import { logMessage, logToStderr } from "../decode.js";
+import { guardLog, logMessage, logToStderr } from "../decode.js";
 
 /**
  * The rate-limit key for a client address. An IPv6 client usually holds a whole /64, so it is counted per /64;
@@ -107,7 +107,7 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     throw new Error("a catalog needs discovery: true; with discovery off no catalog is kept");
   }
   // Without a log function, lines go to stderr, so unexpected errors are never silent.
-  const log = options.log ?? logToStderr;
+  const log = guardLog(options.log ?? logToStderr);
   const scheme = new IncentivUserOpFacilitatorScheme({ ...options, log });
   const eoaScheme = new IncentivEoaTxFacilitatorScheme({ ...options, log });
   const catalog = options.discovery === true ? (options.catalog ?? new Catalog(undefined, undefined, log)) : undefined;

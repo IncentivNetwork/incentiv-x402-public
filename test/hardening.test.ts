@@ -494,6 +494,29 @@ test("logMessage drops credentials written into a URL", () => {
   );
 });
 
+test("logMessage never throws, and cuts URLs from a message that is not a string", () => {
+  const hidden = new Error("hidden");
+  Object.defineProperty(hidden, "message", {
+    get() {
+      throw new Error("no message");
+    },
+  });
+  const noText = {
+    toString() {
+      throw new Error("no text");
+    },
+  };
+  assert.equal(logMessage(Object.create(null)), "unprintable error", "an object with no prototype");
+  assert.equal(logMessage(noText), "unprintable error", "a toString that throws");
+  assert.equal(logMessage(hidden), "unprintable error", "a message getter that throws");
+  assert.equal(logMessage(Object.assign(new Error(), { message: 42 })), "42", "a message that is not a string");
+  assert.equal(
+    logMessage(Object.assign(new Error(), { message: { toString: () => "at https://rpc.example/v2/KEY" } })),
+    "at https://rpc.example/…",
+    "a URL in a message that is not a string",
+  );
+});
+
 test("a malformed asset is asset_mismatch, not an internal error", async () => {
   const s = new IncentivEoaTxFacilitatorScheme();
   const r = { ...req(), asset: "usdc" };

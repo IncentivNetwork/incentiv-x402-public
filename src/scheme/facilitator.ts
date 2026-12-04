@@ -2,7 +2,7 @@ import { getAddress, hashMessage, isAddressEqual, recoverAddress, decodeFunction
 import type { Network, PaymentPayload, PaymentRequirements, SchemeNetworkFacilitator, SettleResponse, VerifyResponse } from "@x402/core/types";
 import { accountAbi, accountFactoryAbi, entryPointAbi, erc20Abi, TRANSFER_GATE_REASONS, transferGateAbi } from "../abi.js";
 import { MAINNET, MAX_TIMEOUT_SECONDS, NETWORK, SCHEME, ZERO32, type IncentivConfig } from "../constants.js";
-import { checkPaysRequirements, checkUsdcPositive, decodePaymentOp, isExpired, logMessage, logToStderr, PaymentError, publicMessage, type DecodedPayment } from "../decode.js";
+import { checkPaysRequirements, checkUsdcPositive, decodePaymentOp, guardLog, isExpired, logMessage, logToStderr, PaymentError, publicMessage, type DecodedPayment } from "../decode.js";
 import { settlementStore, type SettledStore } from "../facilitator/store.js";
 import {
   bundlerRpc,
@@ -41,8 +41,15 @@ export interface FacilitatorOptions {
   settleTimeoutMs?: number;
   pollIntervalMs?: number;
   now?: () => number;
-  /** Receives one JSON-ready record per notable event, including the details of unexpected errors. Default: JSON lines on stderr. */
-  log?: (line: Record<string, unknown>) => void;
+  /**
+   * Receives one JSON-ready record per notable event, including the details of unexpected errors. Default, also for
+   * `null`: JSON lines on stderr. Any other value that is not a function is refused with a TypeError. A logger's
+   * failures are dropped: a throw, or a rejected promise it returns, never ends the facilitator or changes an answer,
+   * as long as it is a native promise whose `constructor` is still `Promise`, or its `then` works. Bind a method of a
+   * logger object (`logger.info.bind(logger)`): it is never called on that object, so an unbound method that reads
+   * `this` can throw, and its lines are lost.
+   */
+  log?: ((line: Record<string, unknown>) => void) | null;
 }
 
 type Parsed = Checked & { validUntil: number; maxTimeoutSeconds: number; settleDeadline?: number };
@@ -77,7 +84,7 @@ export class IncentivUserOpFacilitatorScheme implements SchemeNetworkFacilitator
     this.settleTimeoutMs = options.settleTimeoutMs ?? 60_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 1_000;
     this.now = options.now ?? (() => Date.now());
-    this.log = options.log ?? logToStderr;
+    this.log = guardLog(options.log ?? logToStderr);
     this.operationHistory = new OperationHistory(this.store, this.log);
   }
 

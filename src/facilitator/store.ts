@@ -2,6 +2,7 @@ import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync,
 import { dirname } from "node:path";
 import type { SettleResponse } from "@x402/core/types";
 import type { Hex } from "viem";
+import { guardLog } from "../decode.js";
 import type { OperationCheckpoint } from "./operation-history.js";
 
 /**
@@ -310,9 +311,15 @@ export class FileStore extends MemoryStore {
   private ancestorsSynced = false;
   private initialized = false;
   private missingReported = false;
+  private readonly log: ((line: Record<string, unknown>) => void) | undefined;
 
-  constructor(private readonly path: string, private readonly log?: (line: Record<string, unknown>) => void) {
+  /**
+   * `log`, unless `undefined` or `null`, hears when the file goes missing; its failures are dropped, as for the
+   * facilitator's `log`.
+   */
+  constructor(private readonly path: string, log?: ((line: Record<string, unknown>) => void) | null) {
     super();
+    this.log = log === undefined || log === null ? undefined : guardLog(log);
     const file = readStoreFile(path);
     if (file === undefined) return;
     this.initialized = true;
@@ -578,11 +585,8 @@ export class FileStore extends MemoryStore {
   private reportMissingStore() {
     if (!this.initialized || this.missingReported) return;
     this.missingReported = true;
-    try {
-      this.log?.({ event: "store_missing", path: this.path });
-    } catch {
-      /* A failed logger must not prevent persistence recovery. */
-    }
+    // The logger is guarded, so a failing one cannot prevent persistence recovery.
+    this.log?.({ event: "store_missing", path: this.path });
   }
 
   private ensureStoreDirectory() {

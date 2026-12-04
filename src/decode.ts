@@ -27,12 +27,46 @@ export function logToStderr(line: Record<string, unknown>): void {
   console.error(JSON.stringify({ time: new Date().toISOString(), ...line }));
 }
 
+const guardedLogs = new WeakSet<object>();
+
+/**
+ * A `log` option as the facilitator calls it: a throw is dropped, and so is the rejection of what the logger returns,
+ * such as from a logger that ships lines to a service that is down. A log line never ends the process or changes an
+ * answer, and nothing waits for it. The result is awaited, so a rejection is covered as far as `await` reaches it:
+ * from a native promise whose `constructor` is still `Promise`, whatever its own `then` or `catch` do, and from any
+ * other promise or thenable through its `then`, so not when that `then` is missing or throws. The logger is called
+ * with the caller's receiver, as without the guard. A logger that is already guarded is returned as is. A `log` that
+ * is not a function (an object such as `console`, a string) is refused, so that mistake fails at construction instead
+ * of losing every line. A function that throws when called is not caught here, and its lines are lost: a class, or a
+ * logger's method that reads `this` passed unbound (`logger.info` rather than `logger.info.bind(logger)` or
+ * `(line) => logger.info(line)`), since the caller's receiver is never the logger object.
+ */
+export function guardLog(log: (line: Record<string, unknown>) => void): (line: Record<string, unknown>) => void {
+  if (typeof log !== "function") throw new TypeError(`log must be a function, got ${log === null ? "null" : typeof log}`);
+  if (guardedLogs.has(log)) return log;
+  const guarded = async function (this: unknown, line: Record<string, unknown>) {
+    try {
+      await Reflect.apply(log, this, [line]);
+    } catch {
+      // Dropped: see above.
+    }
+  };
+  guardedLogs.add(guarded);
+  return guarded;
+}
+
 /**
  * An error's full text for the facilitator's own log: every line is kept, but each URL is cut to its scheme and
  * host, because RPC and bundler URLs often carry an API key in the path or query.
  */
 export function logMessage(e: unknown, max = 4_000): string {
-  const raw = e instanceof Error ? e.message : String(e);
+  let raw: string;
+  try {
+    raw = String(e instanceof Error ? e.message : e);
+  } catch {
+    // Formatting a thrown value must not interrupt the error path that logs it.
+    raw = "unprintable error";
+  }
   // Each URL (up to whitespace or a double quote, so a URL inside JSON keeps the fields after it) is parsed, and
   // only its host is kept: credentials in user:password@, the path and the query all go. Brackets, apostrophes
   // and backticks are left to the cut, so none of them in a key can end it early (a closing quote after a URL is

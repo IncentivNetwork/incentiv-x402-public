@@ -3,7 +3,7 @@ import type { Address, Hex } from "viem";
 import type { Network, PaymentPayload, PaymentRequirements, SchemeNetworkFacilitator, SettleResponse, VerifyResponse } from "@x402/core/types";
 import { erc20Abi, TRANSFER_GATE_REASONS, transferGateAbi } from "../abi.js";
 import { EOA_SCHEME, MAINNET, MAX_TIMEOUT_SECONDS, NETWORK, type IncentivConfig } from "../constants.js";
-import { checkPaysRequirements, checkUsdcPositive, isExpired, logMessage, logToStderr, PaymentError, publicMessage } from "../decode.js";
+import { checkPaysRequirements, checkUsdcPositive, guardLog, isExpired, logMessage, logToStderr, PaymentError, publicMessage } from "../decode.js";
 import { decodeEoaPayment, type DecodedEoaPayment } from "../eoa.js";
 import { settlementStore, type SettledStore } from "../facilitator/store.js";
 import { makeChain, nonceRefusal, refusedOnSubmit, SettleDeadlineError, withDeadline, type Chain } from "../userop.js";
@@ -39,7 +39,7 @@ export class IncentivEoaTxFacilitatorScheme implements SchemeNetworkFacilitator 
     this.settleTimeoutMs = options.settleTimeoutMs ?? 60_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 1_000;
     this.now = options.now ?? (() => Date.now());
-    this.log = options.log ?? logToStderr;
+    this.log = guardLog(options.log ?? logToStderr);
   }
 
   getExtra(_network: Network) {
