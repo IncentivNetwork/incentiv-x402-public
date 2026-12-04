@@ -58,6 +58,9 @@ test("every local link on every page points to a page that exists", async () => 
 test("the retired self-host guide redirects to the deployment guide", async () => {
   const { base, close } = await serve();
   try {
+    // The redirect carries the same policy and cache lifetime as every page.
+    const page = await fetch(base + "/docs/api");
+    const policy = ["content-security-policy", "x-content-type-options", "referrer-policy", "cache-control"];
     for (const path of ["/docs/self-host", "/docs/self-host.html"]) {
       for (const method of ["GET", "HEAD"]) {
         const res = await fetch(base + path, { method, redirect: "manual" });
@@ -67,6 +70,10 @@ test("the retired self-host guide redirects to the deployment guide", async () =
           "https://github.com/IncentivNetwork/incentiv-x402-public/blob/main/docs/DEPLOY.md",
           `${method} ${path}`,
         );
+        for (const name of policy) {
+          assert.ok(page.headers.get(name), `the page sends ${name}`);
+          assert.equal(res.headers.get(name), page.headers.get(name), `${method} ${path}: ${name}`);
+        }
       }
     }
   } finally {
