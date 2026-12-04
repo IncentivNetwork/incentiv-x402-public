@@ -75,6 +75,12 @@ test("the retired self-host guide redirects to the deployment guide", async () =
           assert.equal(res.headers.get(name), page.headers.get(name), `${method} ${path}: ${name}`);
         }
       }
+      // Other methods get the service's JSON 404, as on every page, not an answer of Express's own.
+      for (const method of ["OPTIONS", "POST"]) {
+        const res = await fetch(base + path, { method, redirect: "manual" });
+        assert.equal(res.status, 404, `${method} ${path}`);
+        assert.deepEqual(await res.json(), { error: "not_found" }, `${method} ${path}`);
+      }
     }
   } finally {
     await close();
