@@ -296,7 +296,7 @@ The listing details (description, schema, listed price) are what the merchant si
 - On the first start after merchant signatures became required, every saved listing and waiting listing is discarded.
 - A domain over its quota in a catalog saved before the quota existed is trimmed as its origins are confirmed.
 
-`/discovery/search` takes a query of at most 200 characters and 10 words; a longer one answers 400 `query_too_long`.
+`/discovery/search` takes a query of at most 200 characters and 10 words, not counting surrounding whitespace; a longer one answers 400 `query_too_long`.
 
 ## 6. Cancellation
 
