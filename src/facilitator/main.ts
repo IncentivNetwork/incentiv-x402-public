@@ -46,9 +46,9 @@ const log = (line: Record<string, unknown>) => console.log(JSON.stringify({ time
 // written.
 const discovery = flagEnv("DISCOVERY", false);
 const catalog = discovery ? new Catalog(join(dataDir, "catalog.json"), Date.now, log) : undefined;
-const { app } = createFacilitatorApp({
+const { app, close } = createFacilitatorApp({
   config,
-  store: new FileStore(join(dataDir, "settled.json")),
+  store: new FileStore(join(dataDir, "settled.json"), log),
   discovery,
   catalog,
   trustProxy: trust === undefined ? undefined : /^\d+$/.test(trust) ? Number(trust) : trust,
@@ -102,6 +102,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
       return log({ event: "shutdown_in_progress", signal });
     }
     shuttingDown = true;
+    close();
     log({ event: "shutdown", signal });
     server.close(() => exit(0));
     setTimeout(() => exit(1), 70_000).unref(); // let an in-flight settle finish (it waits up to 60 s)

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeFunctionData, type Hex } from "viem";
+import { encodeFunctionData, hexToBigInt, numberToHex, parseTransaction, serializeTransaction, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { erc20Abi } from "../src/abi.js";
 import { MAINNET } from "../src/constants.js";
@@ -86,6 +86,17 @@ test("a tampered signature recovers a different sender, so the payer cannot be s
   const flipped = `${raw.slice(0, -2)}${raw.endsWith("00") ? "01" : "00"}` as Hex;
   const d = await decodeEoaPayment(flipped, MAINNET.chainId).catch((e: PaymentError) => e);
   assert.ok(d instanceof PaymentError || d.sender !== owner.address);
+});
+
+test("a high-s copy of a signed payment is refused, as the chain would refuse it", async () => {
+  const secp256k1n = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  const { r, s, yParity, v: _v, ...unsigned } = parseTransaction(await sign());
+  const malleated = serializeTransaction(unsigned as never, {
+    r: r!,
+    s: numberToHex(secp256k1n - hexToBigInt(s!), { size: 32 }),
+    yParity: yParity === 1 ? 0 : 1,
+  });
+  assert.equal(await reason(malleated), "invalid_signature");
 });
 
 test("the EOA server scheme prices in USDC and adds no extra fields", async () => {

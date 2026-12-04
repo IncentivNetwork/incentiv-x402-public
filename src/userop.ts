@@ -21,7 +21,7 @@ import { accountAbi, accountFactoryAbi, entryPointAbi, erc20Abi, paymasterAbi, q
 import { MAINNET, ZERO32, type IncentivConfig } from "./constants.js";
 
 // The public RPC rejects clients without a browser-like user agent.
-const USER_AGENT = "Mozilla/5.0 (compatible; incentiv-x402)";
+export const USER_AGENT = "Mozilla/5.0 (compatible; incentiv-x402)";
 
 export interface Chain {
   config: IncentivConfig;

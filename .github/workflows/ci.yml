@@ -42,6 +42,8 @@ jobs:
       - name: Test deployment checks
         if: runner.os == 'Linux' && !inputs.commit
         run: |
+          node .github/scripts/check-settlement-format.mjs
+          node --test .github/scripts/test-settlement-format.mjs
           bash .github/scripts/test-publish-facilitator.sh
           bash .github/scripts/test-facilitator-readiness.sh
           bash .github/scripts/test-release-order.sh

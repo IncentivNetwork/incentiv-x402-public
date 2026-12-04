@@ -17,7 +17,7 @@ import {
 } from "../src/index.js";
 import { erc20Abi } from "../src/abi.js";
 import { getOpReceipt } from "../src/userop.js";
-import { createMerchant } from "./merchant.js";
+import { createMerchant, demoCatalog } from "./merchant.js";
 
 const PRICE = 10_000n; // $0.01
 const FACILITATOR_PORT = 4120;
@@ -30,7 +30,8 @@ const env = Object.fromEntries(
   readFileSync(".env.e2e", "utf8").split("\n").filter(Boolean).map((l) => l.split("=") as [string, string]),
 );
 const owner = privateKeyToAccount(env.E2E_PAYER_KEY as Hex);
-const merchant = privateKeyToAccount(env.E2E_MERCHANT_KEY as Hex).address;
+const merchantAccount = privateKeyToAccount(env.E2E_MERCHANT_KEY as Hex);
+const merchant = merchantAccount.address;
 const chain = makeChain();
 const clientScheme = new IncentivUserOpClientScheme({ owner, gas: nativeGas ? "native" : "token" });
 const payer = await clientScheme.account();
@@ -65,11 +66,11 @@ if (payerStart < MIN_PAYER_BALANCE) {
 
 // Facilitator and merchant, both in this process.
 const store = new MemoryStore();
-const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true });
+const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true, catalog: demoCatalog(merchant) });
 const servers: Server[] = [];
 await new Promise<void>((ok) => servers.push(facilitatorApp.listen(FACILITATOR_PORT, () => ok())));
 const facilitatorUrl = `http://localhost:${FACILITATOR_PORT}`;
-const merchantApp = createMerchant({ facilitatorUrl, payTo: merchant });
+const merchantApp = createMerchant({ facilitatorUrl, merchant: merchantAccount });
 await new Promise<void>((ok) => servers.push(merchantApp.listen(MERCHANT_PORT, () => ok())));
 await new Promise((r) => setTimeout(r, 1500)); // let the merchant sync /supported
 const url = `http://localhost:${MERCHANT_PORT}/weather`;

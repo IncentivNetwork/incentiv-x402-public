@@ -51,7 +51,7 @@ jobs:
             echo "::error::Tag $TAG must point to a commit on main"
             exit 1
           fi
-          # This baseline includes the release blockers and the current settlement store format.
+          # This baseline includes the release blockers. The verified image is also checked for store compatibility.
           baseline=c81d10fe5d3c0c67739bef4154384ef577e73141
           if ! git merge-base --is-ancestor "$baseline" "$COMMIT"; then
             echo "::error::Tag $TAG predates the supported facilitator release baseline"
@@ -100,7 +100,7 @@ jobs:
           ref: ${{ needs.release.outputs.commit }}
           path: release-source
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -109,6 +109,18 @@ jobs:
       - name: Publish or verify the release image
         id: image
         run: bash .github/scripts/publish-facilitator.sh release-source
+
+      - name: Check settlement journal compatibility
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          REGISTRY=${IMAGE%%/*}
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          trap 'docker logout "$REGISTRY"' EXIT
+          docker pull "$IMAGE"
+          docker run --rm -i --network none --read-only --tmpfs /tmp:rw,noexec,nosuid --entrypoint node \
+            "$IMAGE" --input-type=module < .github/scripts/check-settlement-format.mjs
 
       - name: Roll out
         env:

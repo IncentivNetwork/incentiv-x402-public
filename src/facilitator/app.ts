@@ -1,11 +1,13 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { x402Facilitator } from "@x402/core/facilitator";
 import { EOA_SCHEME, NETWORK, SCHEME } from "../constants.js";
+import { LISTING_CHECK_MS, MERCHANT_LISTING_EXTENSION } from "./merchant-listing.js";
 import { Catalog, QueryTooLongError } from "./catalog.js";
+import { ORIGIN_SWEEP_INTERVAL_MS } from "./origin-verifier.js";
 import { IncentivEoaTxFacilitatorScheme } from "../scheme/facilitator-eoa.js";
 import { IncentivUserOpFacilitatorScheme, type FacilitatorOptions } from "../scheme/facilitator.js";
 import { makeChain } from "../userop.js";
-import { logMessage, logToStderr } from "../decode.js";
+import { guardLog, logMessage, logToStderr } from "../decode.js";
 
 /**
  * The rate-limit key for a client address. An IPv6 client usually holds a whole /64, so it is counted per /64;
@@ -62,7 +64,7 @@ export interface FacilitatorAppOptions extends FacilitatorOptions {
   verifyPerMinute?: number;
   settlePerMinute?: number;
   /**
-   * Bazaar discovery: the catalog of paid resources, `/discovery/*` and the `bazaar` extension in `/supported`.
+   * Bazaar discovery: the catalog of paid resources, `/discovery/*` and the `bazaar` and `incentiv-listing` extensions in `/supported`.
    * Off by default; when off, no catalog is kept and a settle records nothing. Only `true` turns it on: any
    * value that is not a boolean (a string such as "off", say) is refused.
    */
@@ -84,6 +86,8 @@ export interface FacilitatorAppOptions extends FacilitatorOptions {
 
 /** How long a /health answer is reused, so the endpoint cannot be used to flood the RPC and bundler. */
 const HEALTH_CACHE_MS = 5_000;
+/** Leave time after the optional listing check to record its outcome and send the payment result. */
+const SETTLE_RESPONSE_RESERVE_MS = 100;
 
 export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   app: Express;
@@ -91,6 +95,8 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   eoaScheme: IncentivEoaTxFacilitatorScheme;
   /** The catalog in use; undefined with discovery off. */
   catalog: Catalog | undefined;
+  /** Stops the catalog's background origin checks, for an app that is being shut down. */
+  close(): void;
 } {
   // Discovery is on only for `discovery: true`. A truthy string from a setting ("off") must not turn it on, and
   // a catalog that would be ignored is a mistake worth stopping for.
@@ -101,13 +107,23 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     throw new Error("a catalog needs discovery: true; with discovery off no catalog is kept");
   }
   // Without a log function, lines go to stderr, so unexpected errors are never silent.
-  const log = options.log ?? logToStderr;
+  const log = guardLog(options.log ?? logToStderr);
   const scheme = new IncentivUserOpFacilitatorScheme({ ...options, log });
   const eoaScheme = new IncentivEoaTxFacilitatorScheme({ ...options, log });
   const catalog = options.discovery === true ? (options.catalog ?? new Catalog(undefined, undefined, log)) : undefined;
   const facilitator = new x402Facilitator().register(NETWORK, eoaScheme).register(NETWORK, scheme);
-  if (catalog) facilitator.registerExtension({ key: "bazaar" });
+  let originRefresh: ReturnType<typeof setInterval> | undefined;
+  if (catalog) {
+    catalog.requireOriginControl();
+    // Proofs are refreshed before they expire whether or not anyone reads the catalog, so a listing whose origin
+    // still confirms it never drops out between requests.
+    void catalog.refreshOriginProofs();
+    originRefresh = setInterval(() => void catalog.refreshOriginProofs(), ORIGIN_SWEEP_INTERVAL_MS).unref();
+    facilitator.registerExtension({ key: "bazaar" });
+    facilitator.registerExtension({ key: MERCHANT_LISTING_EXTENSION });
+  }
   const chain = makeChain(options.config);
+  const settleWindowMs = options.settleTimeoutMs ?? 60_000;
   const verifyLimit = new RateLimit(options.verifyPerMinute ?? 120);
   const settleLimit = new RateLimit(options.settlePerMinute ?? 60);
   // Built, and so validated, in both modes; used only with discovery on.
@@ -180,6 +196,7 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   app.post("/settle", limited(settleLimit), async (req, res) => {
     const b = body(req, res);
     if (!b) return;
+    const started = performance.now();
     const result = await facilitator.settle(b.paymentPayload, b.paymentRequirements);
     log({
       event: "settle",
@@ -194,9 +211,12 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     // told the outcome. The payment is final by now: a catalog failure must never turn it into an error for the
     // merchant.
     if (catalog && result.success && b.paymentPayload.extensions?.bazaar) {
-      let status: ReturnType<Catalog["record"]>;
+      let status: Awaited<ReturnType<Catalog["recordVerified"]>>;
       try {
-        status = catalog.record(b.paymentPayload, b.paymentRequirements, undefined, result.payer);
+        // The signature and origin checks share what is left of the settle window, less a reserve for the answer;
+        // a listing that cannot be checked in time is rejected.
+        const deadline = Math.min(performance.now() + LISTING_CHECK_MS, started + settleWindowMs - SETTLE_RESPONSE_RESERVE_MS);
+        status = await catalog.recordVerified(b.paymentPayload, b.paymentRequirements, result.payer, chain.client, () => deadline - performance.now());
       } catch (e) {
         log({ event: "catalog_error", error: logMessage(e) });
         status = { status: "rejected", rejectedReason: "the catalog is unavailable" };
@@ -245,5 +265,5 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     res.status(500).json({ error: "internal_error" });
   });
 
-  return { app, scheme, eoaScheme, catalog };
+  return { app, scheme, eoaScheme, catalog, close: () => clearInterval(originRefresh) };
 }

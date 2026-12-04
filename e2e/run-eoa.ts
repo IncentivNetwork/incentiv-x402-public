@@ -17,7 +17,7 @@ import {
   SCHEME,
 } from "../src/index.js";
 import { erc20Abi } from "../src/abi.js";
-import { createMerchant } from "./merchant.js";
+import { createMerchant, demoCatalog, MERCHANT_ORIGIN } from "./merchant.js";
 
 // The plain-EOA payer: the owner key's own address, the same on every chain.
 const PRICE = 10_000n; // $0.01
@@ -29,7 +29,8 @@ const MIN_CENT = BigInt(process.env.E2E_MIN_CENT ?? "12") * 10n ** 18n; // four 
 const env = Object.fromEntries(readFileSync(".env.e2e", "utf8").split("\n").filter(Boolean).map((l) => l.split("=") as [string, string]));
 const owner = privateKeyToAccount(env.E2E_PAYER_KEY as Hex);
 const payer = owner.address;
-const merchant = privateKeyToAccount(env.E2E_MERCHANT_KEY as Hex).address;
+const merchantAccount = privateKeyToAccount(env.E2E_MERCHANT_KEY as Hex);
+const merchant = merchantAccount.address;
 const chain = makeChain();
 const clientScheme = new IncentivEoaTxClientScheme({ owner });
 const usdc = (a: Address) => chain.client.readContract({ address: MAINNET.usdc, abi: erc20Abi, functionName: "balanceOf", args: [a] });
@@ -64,11 +65,11 @@ if (usdcStart < MIN_USDC || centStart < MIN_CENT) {
 }
 
 const store = new MemoryStore();
-const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true });
+const { app: facilitatorApp } = createFacilitatorApp({ store, discovery: true, catalog: demoCatalog(merchant) });
 const servers: Server[] = [];
 await new Promise<void>((ok) => servers.push(facilitatorApp.listen(FACILITATOR_PORT, () => ok())));
 const facilitatorUrl = `http://localhost:${FACILITATOR_PORT}`;
-await new Promise<void>((ok) => servers.push(createMerchant({ facilitatorUrl, payTo: merchant }).listen(MERCHANT_PORT, () => ok())));
+await new Promise<void>((ok) => servers.push(createMerchant({ facilitatorUrl, merchant: merchantAccount }).listen(MERCHANT_PORT, () => ok())));
 await new Promise((r) => setTimeout(r, 1500));
 const url = `http://localhost:${MERCHANT_PORT}/weather`;
 
@@ -87,7 +88,7 @@ const post = (path: string, body: unknown) =>
 await test("facilitator /supported lists incentiv-eoa-tx and incentiv-userop", async () => {
   const s = (await (await fetch(`${facilitatorUrl}/supported`)).json()) as { kinds: { scheme: string; network: string }[] };
   for (const scheme of [EOA_SCHEME, SCHEME]) assert(s.kinds.some((k) => k.scheme === scheme && k.network === NETWORK), JSON.stringify(s));
-  assert((s as unknown as { extensions: string[] }).extensions.includes("bazaar"), "bazaar extension is not advertised");
+  for (const key of ["bazaar", "incentiv-listing"]) assert((s as unknown as { extensions: string[] }).extensions.includes(key), `${key} extension is not advertised`);
 });
 
 let requirements: any;
@@ -117,7 +118,7 @@ await test("paid request: stock @x402/fetch pays from the EOA and the merchant i
 await test("discovery: the paid resource is cataloged and found by list, filter and search", async () => {
   const list = (await (await fetch(`${facilitatorUrl}/discovery/resources?type=http`)).json()) as { x402Version: number; items: any[]; pagination: { total: number } };
   assert(list.x402Version === 2 && list.pagination.total >= 1, JSON.stringify(list));
-  const item = list.items.find((i) => i.resource.endsWith("/weather"));
+  const item = list.items.find((i) => i.resource === `${MERCHANT_ORIGIN}/weather`);
   assert(item, `weather not listed: ${JSON.stringify(list)}`);
   assert(item.accepts[0].payTo.toLowerCase() === merchant.toLowerCase() && item.accepts[0].network === NETWORK, JSON.stringify(item.accepts));
   assert(item.serviceName === "Incentiv Demo Weather" && item.tags?.includes("weather"), JSON.stringify(item));

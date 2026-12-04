@@ -45,7 +45,7 @@
   "extensions": [],
   "signers": { "eip155:24101": [] }
 }</code></pre>
-  <p><code>extensions</code> lists <code>"bazaar"</code> only when discovery is on. <code>signers</code> is empty because the facilitator holds no signing key.</p>
+  <p><code>extensions</code> lists <code>"bazaar"</code> and <code>"incentiv-listing"</code> only when discovery is on. <code>signers</code> is empty because the facilitator holds no signing key.</p>
 
   <h2>POST /verify</h2>
 <pre><code>curl -X POST https://x402.incentiv.io/verify \
@@ -133,7 +133,7 @@
     <tr><td><code>/discovery/resources</code></td><td><code>type</code>, <code>payTo</code>, <code>scheme</code>, <code>network</code>, <code>limit</code> (at most 100), <code>offset</code></td><td><code>{ x402Version: 2, items, pagination }</code></td></tr>
     <tr><td><code>/discovery/search</code></td><td><code>query</code> (at most 200 characters), plus the same filters and <code>limit</code></td><td><code>{ x402Version: 2, resources, partialResults, pagination: null }</code></td></tr>
   </table>
-  <p>A resource is cataloged when a payment for it settles and its route declared Bazaar discovery info. There is no manual registration. Listings are not authenticated: the details of an entry come from whoever pays. Do not trust them without checking the resource's live <code>402</code>.</p>
+  <p>A resource is cataloged when a payment for it settles and its route declared Bazaar discovery info. There is no manual registration. The payment recipient signs each listing (the <code>incentiv-listing</code> extension), so a payer cannot change its details, and the resource's host confirms the recipient in <code>/.well-known/x402</code>. The signature shows who is paid, not that the listing is accurate: do not trust a listing without checking the resource's live <code>402</code>.</p>
 
   <h2>Errors and limits</h2>
   <table>
@@ -162,12 +162,12 @@
     <tr><td><code>transfer_gate_pending</code>, <code>transfer_gate_blocked</code>, <code>transfer_gate_unavailable</code></td><td>TransferGate would escrow or block the transfer, or could not be read</td></tr>
     <tr><td><code>simulation_failed</code></td><td>The transfer or the operation fails in simulation</td></tr>
     <tr><td><code>already_settled</code>, <code>already_settling</code></td><td>The payment was already reported to another request</td></tr>
-    <tr><td><code>settle_timeout</code></td><td>No receipt within 60 seconds, or the checks did not finish in time. Retry the same payload.</td></tr>
+    <tr><td><code>settle_timeout</code></td><td>No receipt within 60 seconds, or the checks or the claim write did not finish in time. Retry the same payload.</td></tr>
     <tr><td><code>tx_rejected</code>, <code>tx_reverted</code></td><td>The RPC rejected the transaction, or it reverted</td></tr>
     <tr><td><code>userop_rejected</code>, <code>userop_reverted</code></td><td>The bundler rejected the operation, or it reverted</td></tr>
     <tr><td><code>payment_transfer_missing</code></td><td>The receipt does not prove the exact USDC transfer for this payment</td></tr>
     <tr><td><code>settle_unrecorded</code></td><td>The payment executed but could not be recorded. Retry the same payload.</td></tr>
-    <tr><td><code>store_unavailable</code></td><td>The facilitator cannot record claims; nothing was submitted</td></tr>
+    <tr><td><code>store_unavailable</code></td><td>The facilitator cannot record a claim, or release one it recorded too late to submit; nothing was submitted</td></tr>
     <tr><td><code>unexpected_verify_error</code>, <code>unexpected_settle_error</code></td><td>An internal error</td></tr>
   </table>
 </main>
