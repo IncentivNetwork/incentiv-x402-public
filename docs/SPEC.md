@@ -217,7 +217,7 @@ There is no registration. A resource is listed after a payment for it settles an
 3. The resource's origin lists the `payTo` in `/.well-known/x402` (Origin confirmation).
 4. The listing fits the catalog's limits (Catalog limits).
 
-A listing that fails any of these leaves the catalog unchanged, and the payment settles as usual. Catalog failures never change the settle result. When a payment that declares `bazaar` settles, the `/settle` response carries `EXTENSION-RESPONSES`: base64 JSON of `{ "bazaar": { "status": "success" | "rejected", "rejectedReason"? } }`, where `rejectedReason` is a short fixed string such as `no room for this domain`; details go to the facilitator's log.
+A listing that fails any of these is refused, and the payment settles as usual: catalog failures never change the settle result. A refused declaration or signature (1, 2) leaves the catalog unchanged. An origin's denial (3) removes the listings it denies, even when it comes after the check's deadline (Origin confirmation), and a listing refused for room (4) is remembered as a waiting listing (Catalog limits). When a payment that declares `bazaar` settles, the `/settle` response carries `EXTENSION-RESPONSES`: base64 JSON of `{ "bazaar": { "status": "success" | "rejected", "rejectedReason"? } }`, where `rejectedReason` is a short fixed string such as `no room for this domain`; details go to the facilitator's log.
 
 Listings are keyed by method, resource, network and `payTo`. Clients pay what the resource's live 402 asks, not the listed price, and must apply their own URL and network checks at request time, since a public hostname can resolve to a private address.
 
