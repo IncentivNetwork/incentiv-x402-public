@@ -3451,7 +3451,7 @@ test("repeated origin failures cannot starve healthy origin refreshes", async ()
 test("origin verification uses one public HTTPS endpoint and requires an Incentiv recipient declaration", async () => {
   const publicAddress = { address: "8.8.8.8", family: 4 };
   const resolved = await resolveOriginEndpoint("https://api.example.com", async () => [publicAddress]);
-  assert.equal(resolved?.endpoint.href, "https://api.example.com/.well-known/x402");
+  assert.equal(resolved?.endpoint.href, "https://api.example.com/.well-known/x402-incentiv");
   assert.deepEqual(resolved?.addresses, [publicAddress]);
   const localAddress = { address: "127.0.0.1", family: 4 };
   // A DNS answer can be wrong without the origin's say, so a non-public one fails the check without a denial.
@@ -4666,7 +4666,8 @@ test("an origin check denies only on the origin's own answer, over a pinned TLS 
   const sent: RequestOptions[] = [];
   // Keeps the options the check gives node:https, then sends the request to the local server over plain HTTP.
   const send = ((url: URL, options: RequestOptions, callback: Parameters<typeof httpRequest>[2]) => {
-    assert.equal(url.href, "https://api.example.com/.well-known/x402");
+    // Both documents get the same answer here; which one decides is tested on its own.
+    assert.ok(["https://api.example.com/.well-known/x402-incentiv", "https://api.example.com/.well-known/x402"].includes(url.href), url.href);
     sent.push(options);
     return httpRequest({ host: "127.0.0.1", port, path: url.pathname, headers: options.headers, signal: options.signal }, callback);
   }) as unknown as typeof httpsRequest;
@@ -4723,13 +4724,15 @@ test("an origin check denies only on the origin's own answer, over a pinned TLS 
   }
 });
 
-test("an origin check tries the next validated address when one does not accept the connection", async (t) => {
+test("origin fallback first tries the validated address that answered at the dedicated path", async (t) => {
   // The check tries the addresses itself, whatever Node's family autoselection default.
   const autoSelect = getDefaultAutoSelectFamily();
   setDefaultAutoSelectFamily(false);
   t.after(() => setDefaultAutoSelectFamily(autoSelect));
-  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" })
-    .end(JSON.stringify({ network: "eip155:24101", payTo: [merchant] })));
+  const server = createServer((req, res) => {
+    if (req.url === "/.well-known/x402-incentiv") return res.writeHead(404).end();
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ network: NETWORK, payTo: [merchant] }));
+  });
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
   t.after(() => {
     server.closeAllConnections();
@@ -4738,21 +4741,31 @@ test("an origin check tries the next validated address when one does not accept 
   const { port } = server.address() as AddressInfo;
   // The public addresses stand for loopback ones: nothing listens on the first, the server on the second.
   const local: Record<string, string> = { "8.8.8.8": "127.0.0.2", "8.8.4.4": "127.0.0.1" };
+  const attempts: [string, string][] = [];
   // The check's own connection options, over plain HTTP to the local stand-ins.
   const send = ((url: URL, options: RequestOptions, callback: Parameters<typeof httpRequest>[2]) => httpRequest({
     ...options,
     host: url.hostname,
     port,
     path: url.pathname,
-    lookup: (host, lookupOptions, done) => options.lookup!(host, lookupOptions, (error, address, family) => done(
-      error,
-      typeof address === "string" ? local[address]! : address.map((entry) => ({ ...entry, address: local[entry.address]! })),
-      family,
-    )),
+    lookup: (host, lookupOptions, done) => options.lookup!(host, lookupOptions, (error, address, family) => {
+      const records = typeof address === "string" ? [address] : address.map((entry) => entry.address);
+      for (const ip of records) attempts.push([url.pathname, ip]);
+      done(
+        error,
+        typeof address === "string" ? local[address]! : address.map((entry) => ({ ...entry, address: local[entry.address]! })),
+        family,
+      );
+    }),
   }, callback)) as unknown as typeof httpsRequest;
   const dns = async () => [{ address: "8.8.8.8", family: 4 }, { address: "8.8.4.4", family: 4 }];
   const confirmed = await readOrigin("https://api.example.com", dns, send);
   assert.deepEqual(confirmed && [...confirmed], [merchant.toLowerCase()]);
+  assert.deepEqual(attempts.slice(0, 3), [
+    ["/.well-known/x402-incentiv", "8.8.8.8"],
+    ["/.well-known/x402-incentiv", "8.8.4.4"],
+    ["/.well-known/x402", "8.8.4.4"],
+  ]);
 });
 
 test("an origin check keeps an attempt that has not connected while it tries the next address", async (t) => {
@@ -5873,26 +5886,58 @@ test("timed-out listing signatures occupy signer slots until the callback finish
   const p = payload("https://api.example.com/busy", bazaar(), quote.payTo) as PaymentPayload;
   const stalled: { signal: AbortSignal; release: (signature: Hex) => void }[] = [];
   let recovered = false;
+  let completedCalls = 0;
   const extension = createMerchantListingExtension(listingAccount.address, (data, signal) => {
-    if (recovered) return listingAccount.signTypedData(data);
+    if (recovered) {
+      completedCalls++;
+      return listingAccount.signTypedData(data);
+    }
     return new Promise<Hex>((release) => { stalled.push({ signal, release }); });
   }, "https://api.example.com");
-  const proof = () => extension.enrichPaymentRequiredResponse!({}, {
-    requirements: [quote], resourceInfo: p.resource!, error: "Payment required",
-    paymentRequiredResponse: { x402Version: 2, resource: p.resource!, accepts: [quote], extensions: p.extensions },
+  const proof = (requirements: PaymentRequirements[] = [quote]) => extension.enrichPaymentRequiredResponse!({}, {
+    requirements, resourceInfo: p.resource!, error: "Payment required",
+    paymentRequiredResponse: { x402Version: 2, resource: p.resource!, accepts: requirements, extensions: p.extensions },
   });
 
-  const inFlight = Array.from({ length: LISTING_MAX_PENDING_SIGNATURES }, proof);
+  const inFlight = Array.from({ length: LISTING_MAX_PENDING_SIGNATURES }, () => proof());
   assert.equal(await proof(), undefined, "there is no signer queue");
   assert.equal(stalled.length, LISTING_MAX_PENDING_SIGNATURES);
   assert.deepEqual(await Promise.all(inFlight), Array(LISTING_MAX_PENDING_SIGNATURES).fill(undefined));
   assert.ok(stalled.every(({ signal }) => signal.aborted));
   assert.equal(await proof(), undefined, "the callbacks are still pending even though their 402s were sent");
   assert.equal(stalled.length, LISTING_MAX_PENDING_SIGNATURES);
-  for (const { release } of stalled) release("0x");
-  recovered = true;
+  try {
+    stalled[0]!.release("0x");
+    recovered = true;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const second = { ...quote, scheme: SCHEME, extra: { entryPoint: MAINNET.entryPoint } };
+    const partial = await proof([quote, second]) as ListingProof | undefined;
+    assert.equal(Object.keys(partial?.info.signatures ?? {}).length, 1, "one free slot signs the first quote");
+    assert.equal(completedCalls, 1);
+  } finally {
+    for (const { release } of stalled.slice(1)) release("0x");
+  }
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(Object.keys((await proof() as ListingProof).info.signatures).length, 1);
+});
+
+test("duplicate listing digests share one signer slot", async () => {
+  const quote = req(listingAccount.address);
+  const second = { ...quote, scheme: SCHEME, extra: { entryPoint: MAINNET.entryPoint } };
+  const requirements = [...Array<PaymentRequirements>(LISTING_MAX_PENDING_SIGNATURES).fill(quote), second];
+  const p = payload("https://api.example.com/quotes", bazaar(), quote.payTo) as PaymentPayload;
+  let calls = 0;
+  const extension = createMerchantListingExtension(listingAccount.address, (data) => {
+    calls++;
+    return listingAccount.signTypedData(data);
+  }, "https://api.example.com");
+
+  const proof = await extension.enrichPaymentRequiredResponse!({}, {
+    requirements, resourceInfo: p.resource!, error: "Payment required",
+    paymentRequiredResponse: { x402Version: 2, resource: p.resource!, accepts: requirements, extensions: p.extensions },
+  }) as ListingProof | undefined;
+  assert.equal(calls, 2);
+  assert.equal(Object.keys(proof?.info.signatures ?? {}).length, 2);
 });
 
 test("x402 logs a failed signer and still sends the payment challenge", async (t) => {
@@ -5988,36 +6033,41 @@ test("a listing declared last budgets the encoded 402 after other response hooks
   }
 });
 
-test("a 402 near the client's header limit stays readable and payable without a listing proof", async () => {
-  let padding = "";
-  const { url, close } = await signingMerchant((data) => listingAccount.signTypedData(data), true, {
-    key: "other-extension",
-    enrichPaymentRequiredResponse: async () => ({ info: { padding } }),
-  });
-  try {
-    const small = await fetch(url);
-    const unsigned = decodePaymentRequiredHeader(small.headers.get("payment-required")!);
-    await small.text();
-    unsigned.extensions!["incentiv-listing"] = {};
-    padding = "x".repeat(Math.floor((16_100 - encodePaymentRequiredHeader(unsigned).length) * 3 / 4));
-    unsigned.extensions!["other-extension"] = { info: { padding } };
-
-    const prompt = await fetch(url);
-    assert.equal(prompt.status, 402);
-    const header = prompt.headers.get("payment-required")!;
-    await prompt.text();
-    assert.ok(header.length > 16_000);
-    assert.equal(header, encodePaymentRequiredHeader(unsigned), "an optional proof must add no bytes here");
-    const { accepts, resource, extensions } = decodePaymentRequiredHeader(header);
-    const paid = await fetch(url, {
-      headers: { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted: accepts[0]!, resource, extensions, payload: {} }) },
+for (const [pricing, declaration] of [["fixed", true], ["dynamic", { info: { pricing: "dynamic" } }]] as const) {
+  test(`a 402 near the client's header limit stays readable and payable on a ${pricing} route`, async () => {
+    let padding = "";
+    const { url, close } = await signingMerchant((data) => listingAccount.signTypedData(data), declaration, {
+      key: "other-extension",
+      enrichPaymentRequiredResponse: async () => ({ info: { padding } }),
     });
-    assert.equal(paid.status, 200);
-    await paid.text();
-  } finally {
-    await close();
-  }
-});
+    try {
+      const small = await fetch(url);
+      const unsigned = decodePaymentRequiredHeader(small.headers.get("payment-required")!);
+      await small.text();
+      assert.equal((unsigned.extensions!["incentiv-listing"] as { info?: { pricing?: string } }).info?.pricing,
+        declaration === true ? undefined : "dynamic");
+      unsigned.extensions!["incentiv-listing"] = {};
+      padding = "x".repeat(Math.floor((16_100 - encodePaymentRequiredHeader(unsigned).length) * 3 / 4));
+      unsigned.extensions!["other-extension"] = { info: { padding } };
+
+      const prompt = await fetch(url);
+      assert.equal(prompt.status, 402);
+      const header = prompt.headers.get("payment-required")!;
+      await prompt.text();
+      assert.ok(header.length > 16_000);
+      assert.equal(header.length, encodePaymentRequiredHeader(unsigned).length, "optional listing data must add no bytes here");
+      const { accepts, resource, extensions } = decodePaymentRequiredHeader(header);
+      assert.deepEqual(extensions!["incentiv-listing"], {});
+      const paid = await fetch(url, {
+        headers: { "payment-signature": encodePaymentSignatureHeader({ x402Version: 2, accepted: accepts[0]!, resource, extensions, payload: {} }) },
+      });
+      assert.equal(paid.status, 200);
+      await paid.text();
+    } finally {
+      await close();
+    }
+  });
+}
 
 test("merchant proof expiry is enforced before and after authorization", async (t) => {
   const { path, open } = catalogOnDisk(t, "x402-proof-expiry-", { maxEntriesPerPayTo: 1 });

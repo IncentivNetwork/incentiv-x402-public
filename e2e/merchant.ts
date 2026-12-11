@@ -14,7 +14,7 @@ import { Catalog, createMerchantListingExtension, DEFAULT_TIMEOUT_SECONDS, EOA_S
 export const MERCHANT_ORIGIN = "https://weather.example.com";
 
 /**
- * The facilitator's catalog for a run. Nothing serves `/.well-known/x402` on the demo origin, so the catalog's
+ * The facilitator's catalog for a run. Nothing serves `/.well-known/x402-incentiv` or `/.well-known/x402` on the demo origin, so the catalog's
  * origin check confirms the merchant there and nowhere else; the unit tests cover the real check.
  */
 export function demoCatalog(payTo: Address): Catalog {
