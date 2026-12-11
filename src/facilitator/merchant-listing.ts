@@ -6,7 +6,7 @@ export const MERCHANT_LISTING_EXTENSION = "incentiv-listing";
 export const LISTING_PROOF_TTL_SECONDS = 300;
 /** How far ahead of the facilitator's clock a merchant's clock may run before its proofs are refused. */
 export const LISTING_CLOCK_SKEW_SECONDS = 10;
-/** How long the signing extension waits for the merchant's signer before it sends the 402 without a listing proof. */
+/** How long the signing extension waits before it sends the 402 with any signatures already available. */
 export const LISTING_SIGN_MS = 2_000;
 /** Maximum signer operations in flight per merchant extension, including operations that ignore cancellation. */
 export const LISTING_MAX_PENDING_SIGNATURES = 16;

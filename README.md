@@ -58,7 +58,7 @@ app.listen(4021);
 
 ### Be discoverable
 
-Declare discovery info and sign it with the payment recipient. A facilitator with discovery on catalogs the route after a paid request carrying that signature. Publish an `application/json` document at `https://<resource-host>/.well-known/x402` with `{"network":"eip155:24101","payTo":["<merchant-address>"]}`. The facilitator checks that the resource origin confirms the recipient before listing it and rechecks the document periodically, on port 443 and without following redirects. A `404` or `410` there, or a document that leaves the recipient out, removes the origin's listings for that recipient; an outage or a page that is not that JSON only hides them until the document answers again. Agents find verified listings through `/discovery/resources` and `/discovery/search`. Discovery is optional and off by default (`DISCOVERY=on` enables it). A facilitator that offers it lists `bazaar` and `incentiv-listing` under `extensions` in its `/supported` answer.
+Declare discovery info and sign it with the payment recipient. A facilitator with discovery on catalogs the route after a paid request carrying that signature. Publish an `application/json` document at `https://<resource-host>/.well-known/x402-incentiv` with `{"network":"eip155:24101","payTo":["<merchant-address>"]}`. If that path answers `404`, the facilitator reads the same document from `https://<resource-host>/.well-known/x402` instead, so a merchant whose `/.well-known/x402` already serves another directory's document can leave it as it is, and existing merchants that use it need no change. Only a `404` falls back: if your host answers a missing file with a `403` (common for storage buckets behind a CDN) or with an HTML page (a single-page app's catch-all route), publish the dedicated document or make that path answer `404`, or the check fails and your listings are hidden. The facilitator checks that the resource origin confirms the recipient before listing it and rechecks the document periodically, on port 443 and without following redirects. A `410` at the dedicated path removes all of the origin's listings as soon as the facilitator sees it. At a scheduled recheck, a valid document removes listings for recipients it omits. If the dedicated path returns `404`, a `404` or `410` at the shared path also removes the listings at that recheck. A failed check leaves any cached confirmation in place until it expires, then hides the listings until the origin confirms them again. Agents find verified listings through `/discovery/resources` and `/discovery/search`. Discovery is optional and off by default (`DISCOVERY=on` enables it). A facilitator that offers it lists `bazaar` and `incentiv-listing` under `extensions` in its `/supported` answer.
 
 ```ts
 import { bazaarResourceServerExtension, declareDiscoveryExtension } from "@x402/extensions/bazaar";
@@ -84,10 +84,61 @@ server.registerExtension(createMerchantListingExtension(
 //   },
 ```
 
-- The signing key must be on the server. An unpaid request can carry a listing proof for each payment option, valid for five minutes. The key is the `payTo` address's own; for a smart account it is any key its ERC-1271 `isValidSignature` accepts, which for an Incentiv account is a key that controls its funds. So receive the payments of discoverable routes at an address of their own and move the money out regularly, or keep the key in a KMS behind the signing function, which receives an AbortSignal as its second argument for cancellable signing. The extension waits up to 2 seconds and allows up to 16 signing operations in flight per instance, with no queue. A paid retry can proceed without waiting for the signer. If no proof can be issued, the 402 keeps the empty listing declaration. Signatures are added only while the encoded `PAYMENT-REQUIRED` header stays within 8 KiB. Declare `incentiv-listing` after the route's other extensions: x402 runs their hooks in the order declared, and the size check sees only what the hooks before it have added.
+- The signing key must be on the server. An unpaid request can carry a listing proof for each payment option, valid for five minutes. The key is the `payTo` address's own; for a smart account it is any key its ERC-1271 `isValidSignature` accepts, which for an Incentiv account is a key that controls its funds. So receive the payments of discoverable routes at an address of their own and move the money out regularly, or keep the key in a KMS behind the signing function, which receives an AbortSignal as its second argument for cancellable signing. The extension waits up to 2 seconds and includes the signatures it received within that time. Each extension instance signs distinct quotes in payment-option order using up to 16 concurrent signing slots with no queue. A paid retry can proceed without waiting for the signer. If no proof can be issued, the 402 keeps the route's unsigned listing declaration when it fits. The dynamic pricing marker and signatures count toward the 8 KiB `PAYMENT-REQUIRED` header budget. Declare `incentiv-listing` after the route's other extensions: x402 runs their hooks in the order declared, and the size check sees only what the hooks before it have added.
 - The extension signs only routes on the origin it is given: the public HTTPS origin, with no path. Set the route's `resource` to its public URL when the server sees another host or `http`, as it does behind a proxy that ends TLS.
 - The facilitator takes a signature only from a clock at most 10 seconds ahead of its own, so keep the server's clock synced.
 - A listing can also be refused for lack of room: the catalog holds at most 50 listings per payment recipient, 50 per domain (its subdomains, and the sites of a hosting service such as `pages.dev`, share them) and 2,000 in all. The facilitator's `EXTENSION-RESPONSES` header then says `rejected`, with a `rejectedReason` such as `no room for this domain`.
+
+#### Dynamic prices
+
+A route whose price depends on the request, such as transcription billed by audio duration, can keep a single catalog listing. Declare the listing with `declareMerchantListing({ pricing: "dynamic" })` instead of `"incentiv-listing": {}`. Each 402 still quotes the exact amount, the merchant signs that quote together with the opt-in, and each payment is verified and settled against its own quote. The catalog no longer treats a new amount as a competing version of the listing, scores the listing by the amounts actually paid, and marks it with `extensions["incentiv-listing"]` = `{"info":{"pricing":"dynamic"}}` so buyers know to request the route for their own input and pay the live 402. The listed amounts, one per payment scheme, are only the last quotes paid.
+
+```ts
+import type { HTTPRequestContext } from "@x402/core/http";
+import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
+import { EOA_SCHEME, SCHEME, declareMerchantListing } from "@incentiv/x402";
+
+// audioSeconds measures the audio referenced in the parsed JSON body.
+// x402 calls price once per scheme. Share one measurement within each request.
+const quotes = new WeakMap<HTTPRequestContext, Promise<string>>();
+function transcriptionPrice(context: HTTPRequestContext): Promise<string> {
+  let price = quotes.get(context);
+  if (!price) {
+    price = (async () => {
+      const seconds = await audioSeconds(context);
+      if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("Audio duration must be positive and finite");
+      return `$${(Math.ceil(seconds) * 0.0001).toFixed(4)}`;
+    })();
+    quotes.set(context, price);
+  }
+  return price;
+}
+
+const transcribe = {
+  resource: "https://api.speech.example/v1/transcribe",
+  description: "Speech to text at $0.006 per minute of audio, billed per started second. The 402 quotes the exact amount.",
+  accepts: [EOA_SCHEME, SCHEME].map((scheme) => ({
+    scheme,
+    network: NETWORK,
+    payTo: merchant.address,
+    maxTimeoutSeconds: 120,
+    extra: { paymentFlow: "upfront" },
+    price: transcriptionPrice,
+  })),
+  extensions: {
+    ...declareDiscoveryExtension({
+      bodyType: "json",
+      input: { audioUrl: "https://media.example/talk.mp3" },
+      output: { example: { text: "Hello and welcome." } },
+    }),
+    ...declareMerchantListing({ pricing: "dynamic" }),
+  },
+};
+app.use(express.json());
+app.use(paymentMiddleware({ "POST /v1/transcribe": transcribe }, server));
+```
+
+Pass `https://api.speech.example` as the origin to `createMerchantListingExtension` (see Be discoverable above), or the route's 402 carries no listing proof. The paid retry runs the calculation again, so use the same audio on both requests. Describe the pricing rule in the route's `description`, since the listed amount is only an example. Switching an existing listing between fixed and dynamic pricing is a new declaration, which competes with the old one like any other change.
 
 ## Buy: pay for a route
 

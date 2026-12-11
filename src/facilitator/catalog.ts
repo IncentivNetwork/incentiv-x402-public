@@ -63,7 +63,9 @@ const MAX_LIMIT = 100;
  * every `versionHalfLifeMs`), and the best-scored one is served; a tie keeps the one served. Replacing a merchant's
  * listing costs more than the route recently earned, paid to the merchant, and the merchant's own new declaration
  * takes over as its customers pay for it. How a sale was paid (scheme, extra, timeout) and a dynamic route's
- * pathParams are not part of a version; a listing shows one way to pay per scheme paid in the last `staleMs`.
+ * pathParams are not part of a version; a listing shows one way to pay per scheme paid in the last `staleMs`. On a
+ * route whose merchant signed the dynamic-pricing opt-in (`declareMerchantListing`), the quoted amount is not part
+ * of a version either, so its quotes add up to one listing.
  *
  * - Within a payTo, strength is the USDC paid to that payTo for the entry, with no cap. Pushing out a merchant's
  *   routes costs more than they earn, and that money goes to the merchant; a new route gets in once it has earned
@@ -127,20 +129,18 @@ interface Version {
   at: number;
 }
 /**
- * A version competing with the served one, with the schemes it was paid with. Its details are absent when a restart
- * found them left out of the saved catalog: its next payment brings them again, and every decision about it is made
- * then.
+ * A version of a waiting route or one competing with the served version. It can retain its paid schemes while
+ * waiting or competing. When a snapshot leaves out the details, the next payment brings them back.
  */
-interface Alternative extends Version {
+interface UnservedVersion extends Version {
   entry?: DiscoveryEntry;
   schemesPaid: SchemesPaid;
 }
-type WaitingVersion = Version & { entry?: DiscoveryEntry };
 /**
  * A refused entry's strength. The resource's origin and domain are kept in memory. `confirmed` says its host has
  * confirmed its payTo, and is saved with it, so the entry counts toward its domain's limit across restarts.
  */
-type WaitingEntry = { payTo: string; origin: string; domain: string; confirmed: boolean; payers: Payers; paid: bigint; lastPaid: number; versions: WaitingVersion[] };
+type WaitingEntry = { payTo: string; origin: string; domain: string; confirmed: boolean; payers: Payers; paid: bigint; lastPaid: number; versions: UnservedVersion[] };
 /** A payment whose listing is being checked. */
 type ListingCheck = object;
 /**
@@ -148,7 +148,7 @@ type ListingCheck = object;
  * while the payments for it that were being checked then (`awaiting`) are still checked.
  */
 type Forgotten = { row: WaitingEntry; expiresAt: number; awaiting: Set<ListingCheck> };
-type StoredVersion = Omit<WaitingVersion, "fingerprint"> & { fingerprint?: unknown; schemesPaid?: Record<string, number> };
+type StoredVersion = Omit<UnservedVersion, "fingerprint" | "schemesPaid"> & { fingerprint?: unknown; schemesPaid?: Record<string, number> };
 type Stored = DiscoveryEntry & {
   payers?: unknown; payments?: unknown; paid?: unknown; score?: unknown; scoreAt?: unknown; schemesPaid?: unknown;
   alternatives?: StoredVersion[];
@@ -179,10 +179,41 @@ function canonical(value: unknown, normalizeAddresses = true): string {
 
 /**
  * How a sale was paid, which a route offering both schemes can set per scheme: left out of a version, and kept
- * per item in a listing's accepts.
+ * per item in a listing's accepts. On a dynamically priced route the quoted amount is one request's, so it is left
+ * out as well.
  */
-function withoutPayMethod(a: PaymentRequirements): PaymentRequirements {
-  return { ...a, scheme: undefined, extra: undefined, maxTimeoutSeconds: undefined } as unknown as PaymentRequirements;
+function withoutPayMethod(a: PaymentRequirements, dynamic = false): PaymentRequirements {
+  const out = { ...a, scheme: undefined, extra: undefined, maxTimeoutSeconds: undefined };
+  return (dynamic ? { ...out, amount: undefined } : out) as unknown as PaymentRequirements;
+}
+
+/** The `incentiv-listing` info of a route whose price is quoted per request. */
+export const DYNAMIC_PRICING = { pricing: "dynamic" } as const;
+
+/**
+ * Whether an `incentiv-listing` value declares dynamic pricing: `{ info: { pricing: "dynamic" } }`, the form a 402,
+ * a payment's echo and a catalog entry carry. A route may declare it as `{ pricing: "dynamic" }` too.
+ */
+function declaresDynamicPricing(value: unknown, routeShorthand = false): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as { info?: unknown; pricing?: unknown };
+  if (routeShorthand && v.pricing === DYNAMIC_PRICING.pricing) return true;
+  const info = v.info as { pricing?: unknown } | undefined;
+  return !!info && typeof info === "object" && info.pricing === DYNAMIC_PRICING.pricing;
+}
+
+/** Whether a catalog entry is dynamically priced: its merchant signed the marker with its details. */
+export function isDynamicallyPriced(e: Pick<DiscoveryEntry, "extensions">): boolean {
+  return declaresDynamicPricing(e.extensions?.[MERCHANT_LISTING_EXTENSION]);
+}
+
+/**
+ * The `incentiv-listing` declaration for a route's config. `{ pricing: "dynamic" }` marks a route whose price is
+ * quoted per request: the merchant signs the marker with the listing, and the catalog keeps one listing for every
+ * quote, marked so buyers fetch the live 402 for the exact amount.
+ */
+export function declareMerchantListing(options: { pricing?: "fixed" | "dynamic" } = {}) {
+  return { [MERCHANT_LISTING_EXTENSION]: options.pricing === "dynamic" ? { info: { ...DYNAMIC_PRICING } } : {} };
 }
 
 /**
@@ -196,7 +227,7 @@ function fingerprint(e: DiscoveryEntry, merchantVerified: boolean): string {
   const a = e.accepts[0];
   // Hashed, so a version's score can be saved without its details.
   return createHash("sha256")
-    .update(canonical({ ...e, lastUpdated: undefined, accepts: a ? [withoutPayMethod(a)] : e.accepts }, !merchantVerified))
+    .update(canonical({ ...e, lastUpdated: undefined, accepts: a ? [withoutPayMethod(a, isDynamicallyPriced(e))] : e.accepts }, !merchantVerified))
     .digest("hex");
 }
 const FINGERPRINT = /^[0-9a-f]{64}$/;
@@ -254,52 +285,69 @@ export function createMerchantListingExtension(
   return {
     key: MERCHANT_LISTING_EXTENSION,
     dynamicInfoFields: ["expiresAt", "signatures"],
-    // A route declaration enables the extension. Every unsigned response uses the same object marker.
-    enrichDeclaration: () => ({}),
+    // A route declaration enables the extension. Every unsigned response uses the same object marker, with the
+    // dynamic-pricing info when the route declares it (`declareMerchantListing`), so the signature covers it.
+    enrichDeclaration: (declaration) => (declaresDynamicPricing(declaration, true) ? { info: { ...DYNAMIC_PRICING } } : {}),
     async enrichPaymentRequiredResponse(_declaration, { error, paymentRequiredResponse }) {
       // The paid request already carries its 402's echo. The empty object matches the marker and signed
-      // proofs, since x402 ignores both fields in a proof when comparing echoes.
+      // proofs, since x402 compares the echo against the fields the server advertises here.
       if (error === undefined) return {};
+      const dynamic = declaresDynamicPricing(paymentRequiredResponse.extensions?.[MERCHANT_LISTING_EXTENSION]);
+      // Even the unsigned dynamic declaration is optional. Drop it when the other extensions
+      // have used the header budget, since a signed proof would only be larger.
+      if (dynamic && encodePaymentRequiredHeader(paymentRequiredResponse).length > LISTING_HEADER_BYTES) return {};
+      // Work that ignores cancellation keeps its slot until it finishes. Sign what fits now without queueing.
+      const slots = LISTING_MAX_PENDING_SIGNATURES - pendingSignatures;
+      if (slots === 0) return;
       const now = new Date();
       const expiresAt = Math.floor(now.getTime() / 1000) + LISTING_PROOF_TTL_SECONDS;
-      const listings: ReturnType<typeof listingTypedData>[] = [];
+      const listings = new Map<Hex, ReturnType<typeof listingTypedData>>();
       for (const requirements of paymentRequiredResponse.accepts) {
         if (requirements.network !== NETWORK || requirements.payTo.toLowerCase() !== merchant.toLowerCase()) continue;
-        const listing = prepareListing(paymentRequiredResponse, requirements, now);
+        const listing = prepareListing(paymentRequiredResponse, requirements, now, dynamic);
         if ("status" in listing || new URL(listing.entry.resource).origin !== origin) continue;
-        listings.push(typedData(listing, expiresAt));
+        const data = typedData(listing, expiresAt);
+        listings.set(listingDigest(data), data);
+        if (listings.size === slots) break;
       }
-      // Leave the payment challenge usable when the signer is busy. Work that ignores cancellation still
-      // occupies its slot until it finishes, so timeouts cannot grow the signer's backlog.
-      if (!listings.length || pendingSignatures + listings.length > LISTING_MAX_PENDING_SIGNATURES) return;
+      if (!listings.size) return;
+      const deadline = performance.now() + LISTING_SIGN_MS;
+      const timeLeft = () => deadline - performance.now();
       const controller = new AbortController();
-      pendingSignatures += listings.length;
-      const signaturesToWaitFor = listings.map(async (data) => {
+      pendingSignatures += listings.size;
+      const signed = new Map<Hex, Hex>();
+      let firstFailure: { error: unknown } | undefined;
+      const signaturesToWaitFor = Array.from(listings, async ([digest, data]) => {
         try {
-          return await sign(data, controller.signal);
+          if (timeLeft() <= 0) return;
+          const signature = await sign(data, controller.signal);
+          // A signer can resolve after the deadline while the timer callback is still waiting to run.
+          if (!controller.signal.aborted && timeLeft() > 0) signed.set(digest, signature);
+        } catch (error) {
+          if (!controller.signal.aborted) firstFailure ??= { error };
         } finally {
           pendingSignatures--;
         }
       });
-      const signed = await withDeadline(Promise.all(signaturesToWaitFor), LISTING_SIGN_MS).catch((e: unknown) => {
+      await withDeadline(Promise.all(signaturesToWaitFor), Math.ceil(timeLeft())).catch((e: unknown) => {
         controller.abort(e);
-        if (e instanceof SettleDeadlineError) return [];
-        throw e;
+        if (!(e instanceof SettleDeadlineError)) throw e;
       });
       // Add signatures in payment-option order, within the encoded header budget left by the other extensions.
       const signatures: Record<string, Hex> = {};
-      const proof = { info: { expiresAt, signatures } };
+      const proof = { info: { ...(dynamic ? DYNAMIC_PRICING : {}), expiresAt, signatures } };
       const header = () => encodePaymentRequiredHeader({
         ...paymentRequiredResponse, extensions: { ...paymentRequiredResponse.extensions, [MERCHANT_LISTING_EXTENSION]: proof },
       });
-      signed.forEach((signature, i) => {
-        if (!isListingSignature(signature)) return;
-        const digest = listingDigest(listings[i]!);
-        if (Object.hasOwn(signatures, digest)) return;
+      for (const digest of listings.keys()) {
+        const signature = signed.get(digest);
+        if (!isListingSignature(signature)) continue;
         signatures[digest] = signature;
         if (header().length > LISTING_HEADER_BYTES) delete signatures[digest];
-      });
+      }
       if (Object.keys(signatures).length > 0) return proof;
+      // x402 logs a failed hook. Preserve that report when the signer gave us no proof to send.
+      if (!controller.signal.aborted && timeLeft() > 0 && firstFailure) throw firstFailure.error;
     },
   };
 }
@@ -336,9 +384,12 @@ export class Catalog {
   /** The score of each entry's served version. */
   private readonly served = new Map<string, Version>();
   /** Other versions competing to be served, per entry. */
-  private readonly alternatives = new Map<string, Alternative[]>();
+  private readonly alternatives = new Map<string, UnservedVersion[]>();
   /** When each scheme in a served entry's accepts was last paid, so one no longer used is dropped. */
   private readonly schemesPaid = new Map<string, SchemesPaid>();
+  /** Order in which settled quotes arrived, before their listing checks could finish out of order. */
+  private readonly quoteOrder = new WeakMap<PaymentRequirements, number>();
+  private nextQuoteOrder = 0;
   private saveTimer: NodeJS.Timeout | undefined;
   /** Bumped on every change; `written` is the generation on disk. */
   private generation = 0;
@@ -429,10 +480,8 @@ export class Catalog {
           if (!sameSchemeTimes(schemes, storedSchemes)) rewritten = true;
           this.schemesPaid.set(k, schemes);
           const { versions, adjusted } = loadVersions(k, alternatives, now, CATALOG_LIMITS.maxAlternatives, this.merchantVerified, fp);
-          // A version saved without its details has no listed schemes to keep times for.
-          const restored = versions.map((v) => ({ ...v, schemesPaid: v.entry ? loadSchemeTimes(v.entry, v.schemesPaid, false) : new Map<string, number>() }));
-          if (adjusted || restored.some((v, i) => v.entry && !sameSchemeTimes(v.schemesPaid, versions[i]!.schemesPaid))) rewritten = true;
-          this.keepAlternatives(k, restored, now);
+          if (adjusted) rewritten = true;
+          this.keepAlternatives(k, versions, now);
         }
         // Written back as loading keeps it: the earlier format (a list of addresses), a payer the limits drop
         // or cap, and a total the rules reject.
@@ -540,6 +589,10 @@ export class Catalog {
     let changed = false;
     const domain = domainOf(origin);
     const eligible: string[] = [];
+    // A route held for an in-flight check has the same origin requirements as a listed or waiting route.
+    for (const [key, { row }] of this.forgotten) {
+      if (row.origin === origin && !confirmed.has(row.payTo)) this.forgotten.delete(key);
+    }
     for (const [key, entry] of this.entries) {
       const entryOrigin = originOf(entry.resource);
       const payTo = entry.accepts[0]!.payTo;
@@ -587,7 +640,8 @@ export class Catalog {
 
   /**
    * Record a sale in a standalone catalog, one that requires neither merchant authorization nor origin control. The
-   * facilitator requires both, so its sales go through recordVerified, which checks them.
+   * facilitator requires both, so its sales go through recordVerified, which checks them. Without a merchant
+   * signature a dynamic-pricing marker is the payer's, so it is ignored here and the route keeps fixed-price versions.
    */
   record(payload: PaymentPayload, requirements: PaymentRequirements, now = new Date(this.clock()), payer?: string): RecordStatus {
     // A listing recorded here would take a place, and could push another out, before its origin confirms it. Origin
@@ -597,7 +651,7 @@ export class Catalog {
     }
     if (this.merchantVerified) return rejected("merchant authorization is required");
     const listing = prepareListing(payload, requirements, now);
-    return "status" in listing ? listing : this.recordListing(listing, now, payer);
+    return "status" in listing ? listing : this.recordListing(listing, now, payer, ++this.nextQuoteOrder);
   }
 
   /**
@@ -608,17 +662,18 @@ export class Catalog {
     payload: PaymentPayload, requirements: PaymentRequirements, payer: string | undefined,
     client: Pick<PublicClient, "request">, budget: number | (() => number) = LISTING_CHECK_MS,
   ): Promise<RecordStatus> {
+    const order = ++this.nextQuoteOrder;
     const started = performance.now();
     const timeLeft = typeof budget === "number" ? () => budget - (performance.now() - started) : budget;
     // The merchant hears only the fixed reason; the detail is for the facilitator's log.
     const invalid = (detail: string) => rejected("a valid merchant listing signature is required", detail);
     if (timeLeft() <= 0) return invalid("the listing check had no time left");
     const now = new Date(this.clock());
-    const listing = prepareListing(payload, requirements, now);
-    if ("status" in listing) return listing;
     const declaration = payload.extensions?.[MERCHANT_LISTING_EXTENSION] as {
       info?: { expiresAt?: unknown; signatures?: Record<string, unknown> };
     } | undefined;
+    const listing = prepareListing(payload, requirements, now, declaresDynamicPricing(declaration));
+    if ("status" in listing) return listing;
     const expiresAt = declaration?.info?.expiresAt;
     const nowSeconds = Math.floor(now.getTime() / 1000);
     if (requirements.network !== NETWORK) return invalid("the payment is not on Incentiv");
@@ -654,13 +709,20 @@ export class Catalog {
         // As with the signature, an answer that comes with no time left is late, even if it beat the timer.
         const confirmed = await withDeadline(checked, timeLeft())
           .then((answer) => (timeLeft() > 0 ? answer : null), () => null);
-        if (!confirmed?.has(requirements.payTo.toLowerCase())) {
+        const payTo = requirements.payTo.toLowerCase();
+        if (!confirmed?.has(payTo)) {
           return rejected("the resource origin must confirm the payment recipient", confirmed
-            ? "the origin denies payTo: /.well-known/x402 answers 404 or 410, or does not list it"
+            ? "the origin denies payTo: /.well-known/x402-incentiv answers 410 or does not list it, or it answers 404 and "
+              + "/.well-known/x402 answers 404 or 410 or does not list it"
             : confirmed === null
               ? "the origin check did not finish in time"
               : "the origin could not be checked: DNS, TLS, an answer other than a 200 JSON document in the expected form, "
                 + "or no free check slot");
+        }
+        // A concurrent origin check may have revoked the cached answer while this payment was awaiting it.
+        if (!this.originVerifier.confirms(origin, payTo)) {
+          return rejected("the resource origin must confirm the payment recipient",
+            "the cached origin confirmation changed or expired during the listing check");
         }
       }
       const recordedAt = new Date(this.clock());
@@ -671,7 +733,7 @@ export class Catalog {
       const [quote] = listing.entry.accepts;
       listing.entry.accepts = [{ ...quote!, payTo: data.message.payTo, asset: getAddress(quote!.asset.toLowerCase()) }];
       listing.entry.lastUpdated = recordedAt.toISOString();
-      return this.recordListing(listing, recordedAt, payer);
+      return this.recordListing(listing, recordedAt, payer, order);
     } finally {
       checks.delete(check);
       if (!checks.size) this.checking.delete(listing.key);
@@ -680,8 +742,9 @@ export class Catalog {
     }
   }
 
-  private recordListing({ key, entry }: PreparedListing, now: Date, payer?: string): RecordStatus {
+  private recordListing({ key, entry }: PreparedListing, now: Date, payer: string | undefined, order: number): RecordStatus {
     const requirements = entry.accepts[0]!;
+    this.quoteOrder.set(requirements, order);
     const payTo = requirements.payTo.toLowerCase();
     // Self-payments add an entry but never strength.
     const who = typeof payer === "string" && /^0x[0-9a-fA-F]{40}$/.test(payer) && payer.toLowerCase() !== payTo ? payer.toLowerCase() : undefined;
@@ -726,10 +789,10 @@ export class Catalog {
     this.forgotten.delete(key);
     // A version paid for while the entry waited for room keeps what it earned.
     const earned = waiting?.versions.find((v) => v.fingerprint === fp);
-    const { shown, served } = this.choose(key, entry, Number(amount), now.getTime(), earned ? this.decayed(earned, now.getTime()) : 0);
+    const { shown, served } = this.choose(key, entry, Number(amount), now.getTime(), earned);
     // The other versions paid for while it waited keep competing with what they earned.
     const carried = waiting?.versions.filter((v) => v.fingerprint !== fp) ?? [];
-    if (carried.length) this.keepAlternatives(key, [...(this.alternatives.get(key) ?? []), ...carried.map((v) => ({ ...v, schemesPaid: new Map() }))], now.getTime());
+    if (carried.length) this.keepAlternatives(key, [...(this.alternatives.get(key) ?? []), ...carried], now.getTime());
     this.put(key, shown, payers, paid);
     this.changed();
     if (!served) return rejected("another version of this listing has more recent payments");
@@ -785,20 +848,22 @@ export class Catalog {
    * Score this payment's version of the entry and return the version to serve, dated now: the best-scored one,
    * the one already served on a tie. Fewer than maxAlternatives others are kept, the lowest scored dropped.
    */
-  private choose(key: string, entry: DiscoveryEntry, amount: number, now: number, earned = 0): { shown: DiscoveryEntry; served: boolean } {
+  private choose(key: string, entry: DiscoveryEntry, amount: number, now: number, earned?: UnservedVersion): { shown: DiscoveryEntry; served: boolean } {
     const fp = fingerprint(entry, this.merchantVerified);
     const current = this.served.get(key);
     const shownEntry = this.entries.get(key);
     if (!current || !shownEntry) {
-      this.served.set(key, { fingerprint: fp, score: Math.max(earned + amount, floorOf(entry)), at: now });
-      this.schemesPaid.set(key, new Map([[entry.accepts[0]!.scheme, now]]));
-      return { shown: entry, served: true };
+      const score = earned ? this.decayed(earned, now) : 0;
+      this.served.set(key, { fingerprint: fp, score: Math.max(score + amount, floorOf(entry)), at: now });
+      const schemesPaid = earned?.schemesPaid ?? new Map();
+      this.schemesPaid.set(key, schemesPaid);
+      return { shown: this.withEarlierSchemes(entry, earned?.entry, schemesPaid, now), served: true };
     }
     if (current.fingerprint === fp) {
       this.served.set(key, { fingerprint: fp, score: this.decayed(current, now) + amount, at: now });
       const schemesPaid = this.schemesPaid.get(key) ?? new Map();
       this.schemesPaid.set(key, schemesPaid);
-      return { shown: withEarlierSchemes(entry, shownEntry, schemesPaid, now), served: true };
+      return { shown: this.withEarlierSchemes(entry, shownEntry, schemesPaid, now), served: true };
     }
     const others = this.alternatives.get(key) ?? [];
     let mine = others.find((o) => o.fingerprint === fp);
@@ -806,7 +871,7 @@ export class Catalog {
     mine.score = this.decayed(mine, now) + amount;
     mine.at = now;
     // A version restored without its details takes them from this payment.
-    const merged = withEarlierSchemes(entry, mine.entry ?? entry, mine.schemesPaid, now);
+    const merged = this.withEarlierSchemes(entry, mine.entry, mine.schemesPaid, now);
     mine.entry = merged;
     const currentScore = this.decayed(current, now);
     if (mine.score > currentScore) {
@@ -823,7 +888,25 @@ export class Catalog {
     return { shown: { ...shownEntry, lastUpdated: entry.lastUpdated }, served: false };
   }
 
-  private keepAlternatives(key: string, others: Alternative[], now: number) {
+  /** Keep the most recent checked quote per scheme in the order its payment reached the catalog. */
+  private withEarlierSchemes(entry: DiscoveryEntry, earlier: DiscoveryEntry | undefined, schemesPaid: SchemesPaid, now: number): DiscoveryEntry {
+    const quote = entry.accepts[0]!;
+    if (!earlier) {
+      schemesPaid.set(quote.scheme, now);
+      return entry;
+    }
+    const recent = earlier.accepts.filter((a) => (schemesPaid.get(a.scheme) ?? 0) > now - CATALOG_LIMITS.staleMs);
+    // Restored quotes precede live payments and already appear in their saved order.
+    const candidates = [quote, ...recent].sort((a, b) => (this.quoteOrder.get(b) ?? 0) - (this.quoteOrder.get(a) ?? 0));
+    const accepts = sameListing(candidates, isDynamicallyPriced(entry));
+    let merged = { ...entry, accepts };
+    if (JSON.stringify(merged).length > CATALOG_LIMITS.maxEntryChars) merged = { ...entry, accepts: accepts.slice(0, 1) };
+    if (merged.accepts.includes(quote)) schemesPaid.set(quote.scheme, now);
+    for (const scheme of schemesPaid.keys()) if (!merged.accepts.some((a) => a.scheme === scheme)) schemesPaid.delete(scheme);
+    return merged;
+  }
+
+  private keepAlternatives(key: string, others: UnservedVersion[], now: number) {
     others.sort((a, b) => this.decayed(b, now) - this.decayed(a, now));
     others.length = Math.min(others.length, CATALOG_LIMITS.maxAlternatives);
     if (others.length) this.alternatives.set(key, others);
@@ -834,10 +917,10 @@ export class Catalog {
   private remember(key: string, waiting: WaitingEntry | undefined, payTo: string, payers: Payers, paid: bigint, now: number, entry: DiscoveryEntry, fp: string, amount: number) {
     const versions = waiting?.versions ?? [];
     let mine = versions.find((v) => v.fingerprint === fp);
-    if (!mine) versions.push((mine = { fingerprint: fp, score: 0, at: now, entry }));
+    if (!mine) versions.push((mine = { fingerprint: fp, score: 0, at: now, schemesPaid: new Map() }));
     mine.score = this.decayed(mine, now) + amount;
     mine.at = now;
-    mine.entry = entry;
+    mine.entry = this.withEarlierSchemes(entry, mine.entry, mine.schemesPaid, now);
     versions.sort((a, b) => this.decayed(b, now) - this.decayed(a, now));
     versions.length = Math.min(versions.length, CATALOG_LIMITS.maxAlternatives + 1);
     this.pending.delete(key);
@@ -924,7 +1007,7 @@ export class Catalog {
     const served = this.served.get(key);
     if (!entry || !served) return undefined;
     const lastPaid = Date.parse(entry.lastUpdated);
-    const versions = [{ ...served, entry }, ...(this.alternatives.get(key) ?? []).map(({ schemesPaid: _, ...v }) => v)];
+    const versions = [{ ...served, entry, schemesPaid: this.schemesPaid.get(key) ?? new Map() }, ...(this.alternatives.get(key) ?? [])];
     const listed = { payTo: entry.accepts[0]!.payTo.toLowerCase(), origin: originOf(entry.resource), domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers: this.payers.get(key)!, paid: this.paid.get(key)!, lastPaid, versions };
     return { row: listed, expiresAt: lastPaid + CATALOG_LIMITS.maxAgeMs };
   }
@@ -1171,8 +1254,7 @@ export class Catalog {
     const entries: CatalogSnapshot["entries"] = [];
     for (const [k, e] of this.entries) {
       const v = this.served.get(k);
-      const alternatives = this.alternatives.get(k)?.map(({ fingerprint, score, at, entry, schemesPaid }) =>
-        ({ score, at, fingerprint, entry, schemesPaid: entry ? Object.fromEntries(schemesPaid) : undefined }));
+      const alternatives = this.alternatives.get(k)?.map(snapshotVersion);
       entries.push({
         key: k,
         domain: alternatives?.length ? this.domains.get(k) : undefined,
@@ -1187,14 +1269,16 @@ export class Catalog {
       domain: row.domain,
       row: {
         key, payers: row.payers, paid: String(row.paid), lastPaid: row.lastPaid, confirmed: row.confirmed || undefined,
-        versions: row.versions.map(({ fingerprint, score, at, entry }) => ({ score, at, fingerprint, entry })),
+        versions: row.versions.map(snapshotVersion),
       },
     })).reverse();
     return { entries, pending, merchantVerified: this.merchantVerified };
   }
 }
 
-function prepareListing(payload: ListingDeclaration, requirements: PaymentRequirements, now: Date): PreparedListing | RecordStatus {
+function prepareListing(
+  payload: ListingDeclaration, requirements: PaymentRequirements, now: Date, dynamicPricing = false,
+): PreparedListing | RecordStatus {
   const ext = payload.extensions?.bazaar as { info?: { input?: { type?: unknown } } } | undefined;
   if (!ext || typeof ext !== "object") return rejected("no bazaar discovery info");
   let extJson: string;
@@ -1249,17 +1333,20 @@ function prepareListing(payload: ListingDeclaration, requirements: PaymentRequir
   let entry: DiscoveryEntry | undefined;
   try {
     entry = normalize({
-    resource: url,
-    type: "http",
-    x402Version: payload.x402Version,
-    accepts: [requirements],
-    lastUpdated: now.toISOString(),
-    description: d.description as string | undefined,
-    mimeType: d.mimeType as string | undefined,
-    serviceName: d.serviceName,
-    tags: d.tags,
-    iconUrl: d.iconUrl,
-    extensions: { bazaar: JSON.parse(extJson) as unknown },
+      resource: url,
+      type: "http",
+      x402Version: payload.x402Version,
+      accepts: [requirements],
+      lastUpdated: now.toISOString(),
+      description: d.description as string | undefined,
+      mimeType: d.mimeType as string | undefined,
+      serviceName: d.serviceName,
+      tags: d.tags,
+      iconUrl: d.iconUrl,
+      extensions: {
+        bazaar: JSON.parse(extJson) as unknown,
+        ...(dynamicPricing ? { [MERCHANT_LISTING_EXTENSION]: { info: { ...DYNAMIC_PRICING } } } : {}),
+      },
     });
   } catch (e) {
     return rejected("invalid bazaar discovery info", e instanceof Error ? e.message : String(e));
@@ -1269,8 +1356,12 @@ function prepareListing(payload: ListingDeclaration, requirements: PaymentRequir
   return { key, entry, method };
 }
 
+function snapshotVersion({ fingerprint, score, at, entry, schemesPaid }: UnservedVersion) {
+  return { score, at, fingerprint, entry, schemesPaid: entry ? Object.fromEntries(schemesPaid) : undefined };
+}
+
 function loadVersions(key: string, stored: unknown, now: number, limit: number, merchantVerified: boolean, served?: string) {
-  const versions: (WaitingVersion & { schemesPaid?: Record<string, number> })[] = [];
+  const versions: UnservedVersion[] = [];
   if (!Array.isArray(stored)) return { versions, adjusted: stored !== undefined };
   let adjusted = false;
   for (const raw of stored) {
@@ -1282,7 +1373,7 @@ function loadVersions(key: string, stored: unknown, now: number, limit: number, 
       if (typeof fp !== "string" || !FINGERPRINT.test(fp) || fp === served || versions.some((v) => v.fingerprint === fp)) continue;
       const at = Math.min(raw.at, now);
       if (at !== raw.at) adjusted = true;
-      versions.push({ fingerprint: fp, score: raw.score, at });
+      versions.push({ fingerprint: fp, score: raw.score, at, schemesPaid: new Map() });
       continue;
     }
     try {
@@ -1296,8 +1387,12 @@ function loadVersions(key: string, stored: unknown, now: number, limit: number, 
       if (fp === served || versions.some((v) => v.fingerprint === fp)) continue;
       if (Date.parse(entry.lastUpdated) > now) entry.lastUpdated = new Date(now).toISOString();
       const at = Math.min(raw.at, now);
-      if (at !== raw.at || JSON.stringify(entry) !== JSON.stringify(raw.entry)) adjusted = true;
-      versions.push({ entry, fingerprint: fp, score: raw.score, at, schemesPaid: raw.schemesPaid });
+      // Older waiting rows saved only their most recent payment option and its date in the entry.
+      const legacyWaiting = served === undefined && raw.schemesPaid === undefined && entry.accepts.length === 1;
+      const schemesPaid = loadSchemeTimes(entry, raw.schemesPaid, legacyWaiting);
+      if (at !== raw.at || JSON.stringify(entry) !== JSON.stringify(raw.entry) ||
+          !sameSchemeTimes(schemesPaid, raw.schemesPaid)) adjusted = true;
+      versions.push({ entry, fingerprint: fp, score: raw.score, at, schemesPaid });
     } catch {
       // A malformed version must not prevent valid listings from loading.
     }
@@ -1432,12 +1527,11 @@ function pickRequirements(r: PaymentRequirements): PaymentRequirements {
 }
 
 /**
- * The accepts of one listing: the first item, then one item per other scheme that differs from it only in how a
- * sale was paid (scheme, extra, timeout), at most maxAccepts. Anything else belongs to another version and is
- * not kept.
+ * The accepts of one listing: the first item, then one per other scheme for the same version, up to maxAccepts.
+ * The scheme, extra and timeout may differ across items, and dynamic listings may also have different amounts.
  */
-function sameListing(items: PaymentRequirements[]): PaymentRequirements[] {
-  const listing = (a: PaymentRequirements) => canonical(withoutPayMethod(a));
+function sameListing(items: PaymentRequirements[], dynamic: boolean): PaymentRequirements[] {
+  const listing = (a: PaymentRequirements) => canonical(withoutPayMethod(a, dynamic));
   const out: PaymentRequirements[] = [];
   for (const a of items) {
     if (out.length >= CATALOG_LIMITS.maxAccepts) break;
@@ -1449,24 +1543,9 @@ function sameListing(items: PaymentRequirements[]): PaymentRequirements[] {
 }
 
 /**
- * A sale's entry, listing first the way it was paid and then the other schemes the same version was paid with
- * in the last `staleMs`, so a route that offers both schemes is found by either scheme's filter whichever was used
- * last, and a scheme no longer used drops out. The earlier ones are also dropped if they would put the entry over
- * its size budget. Records this sale in `schemesPaid`, which keeps only the schemes listed.
- */
-function withEarlierSchemes(entry: DiscoveryEntry, earlier: DiscoveryEntry, schemesPaid: SchemesPaid, now: number): DiscoveryEntry {
-  schemesPaid.set(entry.accepts[0]!.scheme, now);
-  const recent = earlier.accepts.filter((a) => (schemesPaid.get(a.scheme) ?? 0) > now - CATALOG_LIMITS.staleMs);
-  let merged = { ...entry, accepts: sameListing([...entry.accepts, ...recent]) };
-  if (JSON.stringify(merged).length > CATALOG_LIMITS.maxEntryChars) merged = entry;
-  for (const scheme of [...schemesPaid.keys()]) if (!merged.accepts.some((a) => a.scheme === scheme)) schemesPaid.delete(scheme);
-  return merged;
-}
-
-/**
  * The catalog's rules for one entry, for new and loaded entries alike: an absolute http(s) resource, bounded
- * text, sanitized service metadata, only the Bazaar extension, only the listed requirements' known fields,
- * and a whole-entry size budget. Returns undefined for an entry that cannot be kept.
+ * text, sanitized service metadata, the Bazaar extension and dynamic pricing marker, the listed requirements'
+ * known fields, and a whole-entry size budget. Returns undefined for an entry that cannot be kept.
  */
 function normalize(e: DiscoveryEntry): DiscoveryEntry | undefined {
   const text = (v: unknown, max: number) => (typeof v === "string" && v.length <= max && !UNSAFE_TEXT.test(v) ? v : undefined);
@@ -1491,11 +1570,17 @@ function normalize(e: DiscoveryEntry): DiscoveryEntry | undefined {
     return { ...b, info: { ...b.info, input: rest } };
   })() : bazaar;
   const mimeType = text(e.mimeType, CATALOG_LIMITS.maxMimeTypeChars);
+  // Only the dynamic-pricing marker is kept from the listing extension, in its one form.
+  const dynamic = isDynamicallyPriced(e);
+  const extensions = {
+    ...(declared === undefined ? {} : { bazaar: declared }),
+    ...(dynamic ? { [MERCHANT_LISTING_EXTENSION]: { info: { ...DYNAMIC_PRICING } } } : {}),
+  };
   const out: DiscoveryEntry = {
     resource: e.resource,
     type: "http",
     x402Version: e.x402Version,
-    accepts: sameListing(e.accepts.filter((x) => x && typeof x === "object").map(pickRequirements)),
+    accepts: sameListing(e.accepts.filter((x) => x && typeof x === "object").map(pickRequirements), dynamic),
     lastUpdated: e.lastUpdated,
     // Line breaks and tabs in a description become spaces; other invisible characters drop the field.
     description: text(typeof e.description === "string" ? e.description.replace(/[\t\n\r\u2028\u2029]+/g, " ") : e.description, CATALOG_LIMITS.maxDescriptionChars),
@@ -1503,7 +1588,7 @@ function normalize(e: DiscoveryEntry): DiscoveryEntry | undefined {
     serviceName: isValidServiceName(e.serviceName) ? e.serviceName : undefined,
     tags: sanitizeTags(e.tags),
     iconUrl: isValidIconUrl(e.iconUrl) ? e.iconUrl : undefined,
-    extensions: declared === undefined ? undefined : { bazaar: declared },
+    extensions: Object.keys(extensions).length ? extensions : undefined,
   };
   for (const k of Object.keys(out) as (keyof DiscoveryEntry)[]) if (out[k] === undefined) delete out[k];
   if (!out.accepts.length) return undefined;

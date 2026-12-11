@@ -28,9 +28,19 @@ const MAX_RECIPIENTS = 128;
 // What the last full read listed and what rereads have added since: a full answer still takes as many again.
 const MAX_CACHED_RECIPIENTS = 2 * MAX_RECIPIENTS;
 const NO_RECIPIENTS: ReadonlySet<string> = new Set();
+// The dedicated path can explicitly revoke the whole origin, even during a read for a new recipient.
+const DEDICATED_REVOCATION: ReadonlySet<string> = new Set();
 const CAIP2 = /^[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}$/;
 // The eip155 profile of CAIP-2 names the chain by its decimal id.
 const EIP155 = /^eip155:[1-9][0-9]{0,31}$/;
+
+/**
+ * Where an origin confirms its Incentiv recipients. The dedicated document comes first, so an origin can keep the
+ * shared /.well-known/x402 in whatever form other directories read it. The shared one is read only when the
+ * dedicated one answers 404: any other answer there, a 410 or a document without the recipient included, decides.
+ */
+export const ORIGIN_DOCUMENT_PATH = "/.well-known/x402-incentiv";
+export const SHARED_ORIGIN_DOCUMENT_PATH = "/.well-known/x402";
 
 export function originOf(resource: string) {
   return new URL(resource).origin;
@@ -71,12 +81,12 @@ function publicAddress({ address, family }: LookupAddress) {
 }
 
 /**
- * The URL of an origin's document, or undefined for an origin that can never be checked: one that is not public HTTPS
+ * The URL of an origin's dedicated document, or undefined for an origin that can never be checked: one that is not public HTTPS
  * on port 443, has credentials or a hostname ending in a dot, or is an IP literal the check does not connect to.
  */
 export function originEndpoint(origin: string): URL | undefined {
   if (!isSafePublicHttpsUrl(origin)) return undefined;
-  const endpoint = new URL("/.well-known/x402", origin);
+  const endpoint = new URL(ORIGIN_DOCUMENT_PATH, origin);
   // A hostname ending in a dot is the same DNS name, but a server may route it apart from the one without, so the
   // document of either does not vouch for the other.
   if (endpoint.port || endpoint.username || endpoint.password || endpoint.hostname.endsWith(".")) return undefined;
@@ -158,9 +168,11 @@ async function resolveDns(host: string, signal: AbortSignal): Promise<LookupAddr
 
 /**
  * A missing result means the check could not complete, or the origin can never be checked (see originEndpoint): only
- * the origin's own answer over TLS denies. An empty set is that denial: 404 or 410, or a JSON document that does not
- * list the recipient. Anything else the origin answers, a body that is not JSON included, may be a deploy or a
- * maintenance page, so it fails the check without denying.
+ * the origin's own answer over TLS denies. An empty set is that denial: a 410 or a JSON document that does not list
+ * the recipient at the dedicated path, or, when that path answers 404, a 404, a 410 or such a document at the shared
+ * one. Anything else the origin answers, a body that is not JSON included, may be a deploy or a maintenance page, so
+ * it fails the check without denying, and the shared document is not read. Both reads share one deadline and the
+ * validated addresses, with the fallback trying the address that returned the 404 first.
  */
 export async function readOrigin(
   origin: string,
@@ -170,7 +182,31 @@ export async function readOrigin(
   const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const target = await resolveOriginEndpoint(origin, (host) => resolve(host, signal));
   if (signal.aborted || !target) return undefined;
-  const { addresses, endpoint } = target;
+  const dedicated = await readDocument(target.endpoint, target.addresses, signal, send);
+  if (!dedicated || dedicated.status === 200) return dedicated?.recipients;
+  if (dedicated.status === 410) return DEDICATED_REVOCATION;
+
+  // The address that returned the 404 has already answered over TLS. Try it first so a slow
+  // address earlier in the DNS order does not consume the fallback's remaining time again.
+  const addresses = [dedicated.address, ...target.addresses.filter((address) => address !== dedicated.address)];
+  const shared = await readDocument(new URL(SHARED_ORIGIN_DOCUMENT_PATH, target.endpoint), addresses, signal, send);
+  if (!shared || shared.status === 200) return shared?.recipients;
+  return NO_RECIPIENTS;
+}
+
+type DocumentResult =
+  | { status: 200; recipients: ReadonlySet<string> }
+  | { status: 404; address: LookupAddress }
+  | { status: 410 };
+
+/** One document, or undefined when the read fails. */
+function readDocument(
+  endpoint: URL,
+  addresses: LookupAddress[],
+  signal: AbortSignal,
+  send: typeof request,
+): Promise<DocumentResult | undefined> {
+  if (signal.aborted) return Promise.resolve(undefined);
   // Each attempt connects only to its validated address, while TLS is checked for the URL's hostname. Node's own
   // family autoselection is off: it closes an attempt when it starts the next. node:https does not follow redirects.
   // No credentials or payment data are sent. The request carries the facilitator's user agent, as its RPC calls do:
@@ -190,14 +226,18 @@ export async function readOrigin(
     let next = 0;
     let delay: NodeJS.Timeout | undefined;
     let done = false;
-    const finish = (recipients?: ReadonlySet<string>) => {
+    const finish = (result?: DocumentResult) => {
+      if (done) return;
       done = true;
       clearTimeout(delay);
-      resolve(recipients);
+      signal.removeEventListener("abort", abort);
+      resolve(result);
       for (const pending of attempts) pending.destroy();
     };
-    const answer = (res: IncomingMessage) => {
-      if (res.statusCode === 404 || res.statusCode === 410) return finish(NO_RECIPIENTS);
+    const abort = () => finish();
+    const answer = (res: IncomingMessage, address: LookupAddress) => {
+      if (res.statusCode === 404) return finish({ status: 404, address });
+      if (res.statusCode === 410) return finish({ status: 410 });
       if (res.statusCode !== 200) return finish();
       if (!/^application\/json(?:\s*;|$)/i.test(res.headers["content-type"] ?? "")) return finish();
       const chunks: Buffer[] = [];
@@ -207,7 +247,10 @@ export async function readOrigin(
         if (bytes > MAX_DOCUMENT_BYTES) finish();
         else chunks.push(chunk);
       });
-      res.on("end", () => finish(parseOriginDocument(Buffer.concat(chunks))));
+      res.on("end", () => {
+        const recipients = parseOriginDocument(Buffer.concat(chunks));
+        finish(recipients && { status: 200, recipients });
+      });
       res.on("error", () => finish());
       res.on("aborted", () => finish());
     };
@@ -221,7 +264,7 @@ export async function readOrigin(
       delay = setTimeout(attempt, CONNECT_ATTEMPT_MS);
       let req: ClientRequest;
       try {
-        req = send(endpoint, options(address), answer);
+        req = send(endpoint, options(address), (res) => answer(res, address));
       } catch {
         attempt();
         return;
@@ -251,7 +294,7 @@ export async function readOrigin(
       req.end();
     };
     // Whatever the attempts do, the deadline ends the check.
-    signal.addEventListener("abort", () => finish(), { once: true });
+    signal.addEventListener("abort", abort, { once: true });
     attempt();
   });
 }
@@ -316,8 +359,8 @@ export class OriginVerifier {
   /**
    * The recipients the origin confirms, from the cache while its answer is valid. An answer that does not list
    * `payTo` is read again, at most once per NEGATIVE_TTL_MS, so a recipient the origin has just added is not
-   * refused until the next refresh. That read only adds the recipients its answer lists, those the checks waiting on
-   * it are for first, while the cached answer holds at most twice what a document can.
+   * refused until the next refresh. A 410 at the dedicated path revokes the cached proof. Other answers on this
+   * read only add recipients, prioritizing those the checks are waiting for, up to twice the document's limit.
    */
   async check(origin: string, refresh = false, payTo?: string): Promise<ReadonlySet<string> | undefined> {
     const now = this.now();
@@ -346,8 +389,9 @@ export class OriginVerifier {
         : undefined;
       // A read for one more recipient adds what its answer lists, for every check waiting on it, and leaves the rest of
       // the cached answer, and its refresh time, as they were: whoever pays for a listing on a host must not choose
-      // when the host's denial applies to its other listings.
-      if (live && reread) {
+      // when an omission applies to the host's other listings. A 410 at the dedicated path is the host revoking every
+      // recipient on purpose, not a document in flux, so it applies at once.
+      if (live && reread && addresses !== DEDICATED_REVOCATION) {
         live.readAt = at;
         if (!addresses) {
           // The host failed, so its next read waits as after a failed refresh, whether its refresh failed before or
