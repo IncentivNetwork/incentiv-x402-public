@@ -22,7 +22,9 @@ const REFRESH_MARGIN_MS = 35 * 60_000;
 export const ORIGIN_SWEEP_INTERVAL_MS = 1_000;
 const ADMISSION_QUEUE_TIMEOUT_MS = 3_000;
 const NEGATIVE_TTL_MS = 30_000;
-const MAX_CACHED_ORIGINS = 4_096;
+// Room for the 7,000 origins a full catalog and its waiting routes can name, and for new listings' origins beyond
+// them. When it is full, an origin no listing or waiting route names goes first: see `retainOrigins`.
+const MAX_CACHED_ORIGINS = 8_192;
 const MAX_NEGATIVE_ORIGINS = 128;
 const MAX_RECIPIENTS = 128;
 // What the last full read listed and what rereads have added since: a full answer still takes as many again.
@@ -304,18 +306,23 @@ type Proof = { addresses: CheckResult; expiresAt: number; refreshAt: number; rea
 // A read, or a check waiting for a slot, with the recipients of the checks that wait on it; a waiting check keeps
 // its own recipient as payTo, for the read it starts.
 type Read = { promise: Promise<CheckResult>; asked: Set<string> };
+// A read in flight, and whether a background check started it: each kind has its own slots.
+type InFlightRead = Read & { background: boolean };
 type WaitingCheck = Read & { resolve: (value: CheckResult) => void; timer: NodeJS.Timeout; payTo?: string };
 
 export class OriginVerifier {
-  // A new listing starts only while fewer than eight checks run, so the background checks always have eight of the
-  // sixteen slots. Even when every origin takes its full two seconds and a pass comes every three, seven of them
-  // refresh 4,900 proofs, each read once since a failed refresh joins the retries, in the 35 minutes before expiry:
-  // more than the 4,000 origins of a full catalog and its waiting routes. The eighth serves retries.
+  // New listings and background checks have their own slots, so neither can hold the other's. Even when every origin
+  // takes its full two seconds and a pass comes every three, eleven of the twelve background slots refresh 7,700
+  // proofs, each read once since a failed refresh joins the retries, in the 35 minutes before expiry: more than the
+  // 7,000 origins of a full catalog and its waiting routes. The twelfth serves retries.
   static readonly admissionSlots = 8;
-  static readonly concurrency = 2 * OriginVerifier.admissionSlots;
+  static readonly backgroundSlots = 12;
+  static readonly concurrency = OriginVerifier.admissionSlots + OriginVerifier.backgroundSlots;
   private readonly positive = new Map<string, Proof>();
   private readonly negative = new Map<string, Proof>();
-  private readonly inFlight = new Map<string, Read>();
+  private readonly inFlight = new Map<string, InFlightRead>();
+  private retained: (origin: string) => boolean = () => false;
+  private counts = { lateRefreshes: 0, admissionsRefused: 0 };
   private readonly queued = new Map<string, WaitingCheck>();
   private readonly listeners = new Set<(origin: string, recipients: ReadonlySet<string>) => void>();
 
@@ -353,7 +360,34 @@ export class OriginVerifier {
   }
 
   get refreshSlots(): number {
-    return OriginVerifier.concurrency - this.inFlight.size;
+    return OriginVerifier.backgroundSlots - this.running(true);
+  }
+
+  /**
+   * When the cache of confirmations is full, an origin for which `retain` is false is dropped before one for which it
+   * is true, so origins checked for listings that never took a place cannot push out those of listed routes.
+   */
+  retainOrigins(retain: (origin: string) => boolean) {
+    this.retained = retain;
+  }
+
+  /**
+   * Cache and slot use, and since the last call: confirmations that expired before their refresh brought a new answer
+   * (the background checks fell behind), and new listings refused because no check slot freed up in time.
+   */
+  stats() {
+    const counts = this.counts;
+    this.counts = { lateRefreshes: 0, admissionsRefused: 0 };
+    return {
+      cachedOrigins: this.positive.size, failedOrigins: this.negative.size,
+      admissionChecks: this.running(false), backgroundChecks: this.running(true), queuedChecks: this.queued.size, ...counts,
+    };
+  }
+
+  private running(background: boolean) {
+    let n = 0;
+    for (const read of this.inFlight.values()) if (read.background === background) n++;
+    return n;
   }
 
   /**
@@ -376,7 +410,7 @@ export class OriginVerifier {
     // Only a failed read puts the retry past the expiry. Until that retry, a check of the expired confirmation fails
     // without reading the host, as the background checks wait for it, and without using the expired answer.
     if (existing && existing.expiresAt <= now && existing.refreshAt > now) return undefined;
-    if (this.inFlight.size >= (refresh ? OriginVerifier.concurrency : OriginVerifier.admissionSlots)) {
+    if (this.running(refresh) >= (refresh ? OriginVerifier.backgroundSlots : OriginVerifier.admissionSlots)) {
       return refresh ? undefined : this.queueAdmission(origin, payTo);
     }
     const asked = new Set(payTo === undefined ? [] : [payTo.toLowerCase()]);
@@ -407,6 +441,9 @@ export class OriginVerifier {
         if (fresh.length) live.addresses = new Set([...cached, ...fresh]);
         return live.addresses;
       }
+      // A confirmation that expired before this answer came was not refreshed in time, unless its host failed.
+      if (addresses !== undefined && existing?.addresses?.size && !existing.refreshFailed && existing.expiresAt <= at &&
+          this.positive.get(origin) === existing) this.counts.lateRefreshes++;
       if (addresses === undefined && live) {
         live.refreshAt = at + NEGATIVE_TTL_MS;
         live.readAt = at;
@@ -419,7 +456,7 @@ export class OriginVerifier {
       const target = addresses?.size ? this.positive : this.negative;
       const limit = addresses?.size ? MAX_CACHED_ORIGINS : MAX_NEGATIVE_ORIGINS;
       target.set(origin, { addresses, expiresAt: at + ttl, refreshAt: at + ttl - (addresses?.size ? REFRESH_MARGIN_MS : 0), readAt: at });
-      if (target.size > limit) target.delete(target.keys().next().value!);
+      if (target.size > limit) target.delete(this.evictable(target, origin));
       return addresses;
     }).then((answer) => {
       if (answer) for (const listener of this.listeners) listener(origin, answer);
@@ -428,16 +465,34 @@ export class OriginVerifier {
       this.inFlight.delete(origin);
       this.startQueuedAdmissions();
     });
-    this.inFlight.set(origin, { promise: read, asked });
+    this.inFlight.set(origin, { promise: read, asked, background: refresh });
     return read;
   }
 
+  /**
+   * The cached origin to drop: the least recently read that no listing or waiting route names, or else the least
+   * recently read, never the one just added. Failures and denials are dropped oldest first.
+   */
+  private evictable(cache: Map<string, Proof>, added: string): string {
+    let oldest: string | undefined;
+    for (const origin of cache.keys()) {
+      if (origin === added) continue;
+      oldest ??= origin;
+      if (cache !== this.positive || !this.retained(origin)) return origin;
+    }
+    return oldest ?? added;
+  }
+
   private queueAdmission(origin: string, payTo?: string): Promise<CheckResult> | undefined {
-    if (this.queued.size >= OriginVerifier.admissionSlots) return undefined;
+    if (this.queued.size >= OriginVerifier.admissionSlots) {
+      this.counts.admissionsRefused++;
+      return undefined;
+    }
     let resolve!: WaitingCheck["resolve"];
     const promise = new Promise<CheckResult>((finish) => { resolve = finish; });
     const timer = setTimeout(() => {
       this.queued.delete(origin);
+      this.counts.admissionsRefused++;
       resolve(undefined);
     }, ADMISSION_QUEUE_TIMEOUT_MS);
     this.queued.set(origin, { promise, resolve, timer, payTo, asked: new Set() });
@@ -446,7 +501,7 @@ export class OriginVerifier {
 
   private startQueuedAdmissions() {
     for (const [origin, waiting] of this.queued) {
-      if (this.inFlight.size >= OriginVerifier.admissionSlots) return;
+      if (this.running(false) >= OriginVerifier.admissionSlots) return;
       this.queued.delete(origin);
       clearTimeout(waiting.timer);
       void this.check(origin, false, waiting.payTo).then(waiting.resolve, () => waiting.resolve(undefined));

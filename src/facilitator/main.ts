@@ -1,7 +1,9 @@
 import { join } from "node:path";
 import { MAINNET, type IncentivConfig } from "../constants.js";
 import { createFacilitatorApp } from "./app.js";
-import { Catalog } from "./catalog.js";
+import { CATALOG_LIMITS, Catalog } from "./catalog.js";
+import { QuotaConfigError, QuotaPolicy } from "./catalog-quota.js";
+import { DISCOVERY_QUOTA_OVERRIDES } from "./discovery-config.js";
 import { FileStore } from "./store.js";
 import { siteRouter } from "./site.js";
 import { logMessage } from "../decode.js";
@@ -45,7 +47,18 @@ const log = (line: Record<string, unknown>) => console.log(JSON.stringify({ time
 // Discovery is optional and off by default. With it off there is no catalog: catalog.json is neither read nor
 // written.
 const discovery = flagEnv("DISCOVERY", false);
-const catalog = discovery ? new Catalog(join(dataDir, "catalog.json"), Date.now, log) : undefined;
+// The quota overrides (discovery-config.ts) are checked at every start, with discovery on or off, and before
+// catalog.json is read: a bad rule stops the start rather than trimming the catalog to the wrong limits.
+try {
+  new QuotaPolicy(DISCOVERY_QUOTA_OVERRIDES, CATALOG_LIMITS);
+} catch (e) {
+  if (!(e instanceof QuotaConfigError)) throw e;
+  console.error(e.message);
+  process.exit(1);
+}
+const catalog = discovery
+  ? new Catalog(join(dataDir, "catalog.json"), Date.now, log, { quotaOverrides: DISCOVERY_QUOTA_OVERRIDES })
+  : undefined;
 const { app, close } = createFacilitatorApp({
   config,
   store: new FileStore(join(dataDir, "settled.json"), log),

@@ -6,6 +6,8 @@ import { NETWORK, SCHEME } from "../constants.js";
 import { isSafePublicHttpsUrl } from "./public-url.js";
 import { CATALOG_COMPETITION_BYTES, competitionExceedsBudget, writeCatalogSnapshot, writeCatalogSnapshotInWorker, type CatalogSnapshot } from "./catalog-snapshot.js";
 import { ORIGIN_SWEEP_INTERVAL_MS, OriginVerifier, domainOf, originEndpoint, originOf } from "./origin-verifier.js";
+import { QuotaPolicy } from "./catalog-quota.js";
+import { DISCOVERY_LIMITS, type QuotaOverride } from "./discovery-config.js";
 import { guardLog, logMessage, logToStderr } from "../decode.js";
 import { SettleDeadlineError, withDeadline } from "../userop.js";
 import { encodePaymentRequiredHeader } from "@x402/core/http";
@@ -42,6 +44,10 @@ export interface ListParams {
 
 const MAX_LIMIT = 100;
 
+/** A page bound as a whole number within [min, max]; a missing or NaN value is the default. */
+const pageBound = (v: number | undefined, fallback: number, min: number, max: number) =>
+  v === undefined || Number.isNaN(v) ? fallback : Math.floor(Math.min(Math.max(v, min), max));
+
 /**
  * Limits on what the catalog keeps. Anyone who settles a USDC payment of at least one atomic unit, even to
  * themselves, can add an entry or update one. In a facilitator the details must carry the payTo's signature
@@ -57,6 +63,12 @@ const MAX_LIMIT = 100;
  * across its hosts and recipients. A replacement at the payTo limit also frees its slots under the domain and
  * catalog limits. A slot still needed under either goes to a new entry only once the least recently paid entry
  * there has not been paid for `staleMs`, whatever its strength.
+ *
+ * A quota override (`QuotaOverride`, given to the constructor) raises both limits for one domain and recipient pair.
+ * Under that domain, and under that recipient, the routes outside the pair keep the usual limit, and all of them
+ * together the override's. Waiting routes follow the same limits in their own pool.
+ *
+ * The limits that change between deployments (`DISCOVERY_LIMITS` in `discovery-config.ts`) are set there.
  *
  * An entry's details (description, schema, listed price) can differ between payments, as a merchant changes its
  * declaration or a route's price varies, so each version is scored by the USDC recently paid for it (halving
@@ -77,11 +89,11 @@ const MAX_LIMIT = 100;
  */
 export const CATALOG_LIMITS = {
   /** Entries kept in total. */
-  maxEntries: 2_000,
+  maxEntries: DISCOVERY_LIMITS.maxEntries,
   /** Entries per receiving address. */
-  maxEntriesPerPayTo: 50,
+  maxEntriesPerPayTo: DISCOVERY_LIMITS.maxEntriesPerPayTo,
   /** Entries per domain (`domainOf`) once origins are verified, shared by all its hosts and recipients. */
-  maxEntriesPerDomain: 50,
+  maxEntriesPerDomain: DISCOVERY_LIMITS.maxEntriesPerDomain,
   /** An entry not paid for this long is dropped. */
   maxAgeMs: 30 * 24 * 60 * 60 * 1000,
   /** An entry not paid for this long can be replaced by any new entry when there is no room. */
@@ -91,7 +103,7 @@ export const CATALOG_LIMITS = {
   /** Payments by one payer that add to an entry's strength. */
   maxPaymentsPerPayer: 4,
   /** Refused entries whose strength is remembered in all; `trimPending` says which is forgotten first. */
-  maxPendingKeys: 2_000,
+  maxPendingKeys: DISCOVERY_LIMITS.maxPendingKeys,
   /** Other versions of a listing kept per entry while they compete with the one served. */
   maxAlternatives: 2,
   /** Ways to pay listed per entry: one per scheme a version was paid with, so either scheme's filter finds it. */
@@ -352,6 +364,119 @@ export function createMerchantListingExtension(
   };
 }
 
+/** A route's recipient (lowercase), origin and registrable domain: fixed by its key, which holds its resource and payTo. */
+type Route = { payTo: string; origin: string; domain: string };
+
+/** One limit on a pool of routes: the keys it counts, in the pool's order, and how many it allows. */
+type Limit = { keys: string[]; limit: number };
+
+/** Keys grouped by a value, each group in the order its keys were added. */
+class Groups {
+  private readonly groups = new Map<string, Set<string>>();
+
+  add(group: string, key: string) {
+    let keys = this.groups.get(group);
+    if (!keys) this.groups.set(group, (keys = new Set()));
+    keys.add(key);
+  }
+
+  delete(group: string, key: string) {
+    const keys = this.groups.get(group);
+    if (!keys) return;
+    keys.delete(key);
+    if (!keys.size) this.groups.delete(group);
+  }
+
+  keys(group: string): string[] {
+    const keys = this.groups.get(group);
+    return keys ? [...keys] : [];
+  }
+
+  size(group: string): number {
+    return this.groups.get(group)?.size ?? 0;
+  }
+
+  largest(): number {
+    let most = 0;
+    for (const keys of this.groups.values()) most = Math.max(most, keys.size);
+    return most;
+  }
+
+  clear() {
+    this.groups.clear();
+  }
+}
+
+/**
+ * Routes by key, indexed by recipient, origin and domain. A key's route never changes, and a key is added to its groups
+ * when it is added to the map and removed with it, so each group lists its keys in the map's order.
+ */
+class RouteMap<V> extends Map<string, V> {
+  readonly byPayTo = new Groups();
+  readonly byDomain = new Groups();
+  readonly byOrigin = new Groups();
+  private readonly routeByKey = new Map<string, Route>();
+  private readonly routeOf: (key: string, value: V) => Route;
+
+  constructor(routeOf: (key: string, value: V) => Route) {
+    super();
+    this.routeOf = routeOf;
+  }
+
+  override set(key: string, value: V): this {
+    if (!this.routeByKey.has(key)) {
+      const route = this.routeOf(key, value);
+      this.routeByKey.set(key, route);
+      this.byPayTo.add(route.payTo, key);
+      this.byDomain.add(route.domain, key);
+      this.byOrigin.add(route.origin, key);
+    }
+    return super.set(key, value);
+  }
+
+  override delete(key: string): boolean {
+    const route = this.routeByKey.get(key);
+    if (route) {
+      this.routeByKey.delete(key);
+      this.byPayTo.delete(route.payTo, key);
+      this.byDomain.delete(route.domain, key);
+      this.byOrigin.delete(route.origin, key);
+    }
+    return super.delete(key);
+  }
+
+  override clear() {
+    this.routeByKey.clear();
+    this.byPayTo.clear();
+    this.byDomain.clear();
+    this.byOrigin.clear();
+    super.clear();
+  }
+
+  route(key: string): Route {
+    return this.routeByKey.get(key)!;
+  }
+
+  /** Every key's route, in the map's order. */
+  routes(): IterableIterator<Route> {
+    return this.routeByKey.values();
+  }
+}
+
+/** What limits read of a pool of routes, listed or waiting. */
+type RoutePool = Pick<RouteMap<unknown>, "byPayTo" | "byDomain" | "route" | "has">;
+
+/** The recipient in a route's key, `<method> <resource> <network> <payTo>`, which is lowercase. */
+const payToOfKey = (key: string) => key.slice(key.lastIndexOf(" ") + 1);
+
+export interface CatalogOptions {
+  /** Larger limits for some domain and recipient pairs, checked before anything is loaded: see `QuotaOverride`. */
+  quotaOverrides?: readonly QuotaOverride[];
+}
+
+/** A listed entry with what reads need of it, in the order reads serve: most recently paid first. */
+type Ordered = { key: string; entry: DiscoveryEntry; origin: string };
+
 /**
  * A facilitator-side catalog of paid resources. An entry is added when a payment for a resource that
  * declared the Bazaar extension settles successfully, so every listing is a resource that was actually paid for;
@@ -363,11 +488,22 @@ export class Catalog {
   private refreshRunning = false;
   private nextOriginRefresh = 0;
   private originRefreshAfter?: string;
-  private readonly entries = new Map<string, DiscoveryEntry>();
+  /** Origins whose confirmation had expired while still waiting for its refresh, at the last background pass. */
+  private overdueOrigins = 0;
+  /** Listed entries, with each one's origin and `domainOf` found once, when it is stored. */
+  private readonly entries = new RouteMap<DiscoveryEntry>((key, entry) =>
+    ({ payTo: payToOfKey(key), origin: originOf(entry.resource), domain: domainOf(entry.resource) }));
   /** Lowercased search text per entry, built once when the entry is stored. */
   private readonly haystacks = new Map<string, string>();
-  /** Each entry's `domainOf`, found once, so a save does not parse every resource again. */
-  private readonly domains = new Map<string, string>();
+  /** Entries in the order reads serve them, kept up to date as entries are paid and removed: see `reorder`. */
+  private order: Ordered[] | undefined;
+  /**
+   * No entry or waiting route can expire before this time (ms), so `expire` scans nothing until then. It holds for
+   * the age limits it was found with.
+   */
+  private nextExpiry = -Infinity;
+  private expiryLimits = { maxAgeMs: 0, staleMs: 0 };
+  private readonly policy: QuotaPolicy;
   /** Payers seen per entry: its strength across a catalog without origin control. */
   private readonly payers = new Map<string, Payers>();
   /** USDC (atomic units) paid for each entry by payers other than its payTo: its strength within the payTo. */
@@ -376,7 +512,7 @@ export class Catalog {
    * Refused entries: their strength, and the decaying score of each version they were paid with (at most
    * maxAlternatives + 1), so the version that earns the entry its place starts with what it was paid while waiting.
    */
-  private readonly pending = new Map<string, WaitingEntry>();
+  private readonly pending = new RouteMap<WaitingEntry>((_key, { payTo, origin, domain }) => ({ payTo, origin, domain }));
   /** The payments whose listing is being checked, by route. */
   private readonly checking = new Map<string, Set<ListingCheck>>();
   /** Routes forgotten while payments for them were being checked, held until those are checked: see `forget`. */
@@ -401,13 +537,16 @@ export class Catalog {
   /**
    * `clock` is injectable for tests; it decides expiry on load, reads and writes. `log` receives one JSON-ready record
    * per notable event (default, also for `null`: JSON lines on stderr); its failures are dropped, as for the
-   * facilitator's `log`.
+   * facilitator's `log`. `options.quotaOverrides` are checked first: a malformed or conflicting rule throws a
+   * `QuotaConfigError` before the file is read.
    */
   constructor(
     private readonly path?: string,
     private readonly clock: () => number = Date.now,
     log?: CatalogLog | null,
+    options: CatalogOptions = {},
   ) {
+    this.policy = new QuotaPolicy(options.quotaOverrides ?? [], CATALOG_LIMITS, "quotaOverrides");
     this.log = guardLog(log ?? logToStderr);
     if (!path) return;
     // Temporary files left by a process that exited mid-write.
@@ -497,20 +636,29 @@ export class Catalog {
     }
     // A file from before the limits existed can be far over them.
     this.expire();
-    const byPayTo = new Map<string, string[]>();
-    for (const [k, e] of this.entries) {
-      const payTo = e.accepts[0]!.payTo.toLowerCase();
-      let keys = byPayTo.get(payTo);
-      if (!keys) byPayTo.set(payTo, (keys = []));
-      keys.push(k);
+    const unexpired = this.entries.size;
+    // Each recipient's limits, the routes outside an override's pair first. The domain limit waits for the origin's
+    // answer (`removeUnconfirmed`): until then nothing says which of a domain's routes it still confirms.
+    for (const payTo of new Set(Array.from(this.entries.routes(), (route) => route.payTo))) {
+      const limits = () => this.recipientLimits(this.entries, payTo, undefined);
+      for (let i = 0; i < limits().length; i++) {
+        const { keys, limit } = limits()[i]!;
+        this.keepStrongest(keys, limit, "paid");
+      }
     }
-    for (const keys of byPayTo.values()) this.keepStrongest(keys, CATALOG_LIMITS.maxEntriesPerPayTo, "paid");
+    const withinRecipients = this.entries.size;
     if (this.merchantVerified) {
       this.keepRecent([...this.entries.keys()], CATALOG_LIMITS.maxEntries);
     } else {
       this.keepStrongest([...this.entries.keys()], CATALOG_LIMITS.maxEntries, "payers");
     }
-    const pendingAdjusted = this.loadPending(pending, now);
+    const { adjusted: pendingAdjusted, trimmed: waitingTrimmed } = this.loadPending(pending, now);
+    // Limits lower than the ones the file was saved under (an earlier or reconfigured build) drop routes for good once
+    // the file is saved: said once, so a rollback or a smaller limit is never silent.
+    const trimmed = { perRecipient: unexpired - withinRecipients, catalog: withinRecipients - this.entries.size, waiting: waitingTrimmed };
+    if (trimmed.perRecipient || trimmed.catalog || trimmed.waiting) {
+      this.log({ event: "catalog_trimmed", listings: this.entries.size, waiting: this.pending.size, removed: trimmed });
+    }
     if (rewritten || pendingAdjusted || this.entries.size !== loaded.length) {
       this.generation++;
       try {
@@ -542,6 +690,7 @@ export class Catalog {
     if (this.originVerifier) return;
     this.requireMerchantAuthorization();
     this.originVerifier = verifier;
+    verifier.retainOrigins((origin) => this.entries.byOrigin.size(origin) > 0 || this.pending.byOrigin.size(origin) > 0);
     // Each answer an origin gives applies once, when it comes, whoever waited for it: a payment that a cached answer
     // confirms has nothing to remove.
     verifier.onAnswer((origin, confirmed) => this.removeUnconfirmed(origin, confirmed));
@@ -557,7 +706,7 @@ export class Catalog {
     try {
       this.expire();
       const origins = new Set<string>();
-      for (const entry of this.entries.values()) origins.add(originOf(entry.resource));
+      for (const route of this.entries.routes()) origins.add(route.origin);
       for (const row of this.pending.values()) origins.add(row.origin);
       const expiring: { origin: string; expiresAt: number }[] = [];
       const retries: string[] = [];
@@ -570,6 +719,7 @@ export class Catalog {
         else expiring.push({ origin, expiresAt });
       }
       expiring.sort((a, b) => a.expiresAt - b.expiresAt);
+      this.overdueOrigins = expiring.filter(({ expiresAt }) => expiresAt <= elapsed).length;
       retries.sort();
       const slots = verifier.refreshSlots;
       const before = this.originRefreshAfter;
@@ -593,30 +743,30 @@ export class Catalog {
     for (const [key, { row }] of this.forgotten) {
       if (row.origin === origin && !confirmed.has(row.payTo)) this.forgotten.delete(key);
     }
-    for (const [key, entry] of this.entries) {
-      const entryOrigin = originOf(entry.resource);
-      const payTo = entry.accepts[0]!.payTo;
+    for (const key of this.entries.byDomain.keys(domain)) {
+      const { origin: entryOrigin, payTo } = this.entries.route(key);
       if (entryOrigin === origin) {
-        if (confirmed.has(payTo.toLowerCase())) {
+        if (confirmed.has(payTo)) {
           eligible.push(key);
         } else {
           this.remove(key);
           changed = true;
         }
-      } else if (domainOf(entry.resource) === domain && this.originVerifier?.confirms(entryOrigin, payTo)) {
+      } else if (this.originVerifier?.confirms(entryOrigin, payTo)) {
         // The domain's other hosts count toward its quota once their own origin has confirmed them.
         eligible.push(key);
       }
     }
-    if (eligible.length > CATALOG_LIMITS.maxEntriesPerDomain) {
-      this.keepRecent(eligible, CATALOG_LIMITS.maxEntriesPerDomain);
-      changed = true;
-    }
+    const listed = this.entries;
+    const before = { listings: listed.size, waiting: 0 };
+    if (this.trimDomain(domain, eligible, listed, (keys, limit) => this.keepRecent(keys, limit))) changed = true;
+    const removedListings = before.listings - listed.size;
     // Waiting routes count toward the domain's limit once their host has confirmed them, as in `trimPending`. Routes
     // saved before the limit carry no confirmation, so they are trimmed only after this check's denials, and never
     // for routes whose host has not answered yet.
     const waiting: string[] = [];
-    for (const [key, row] of this.pending) {
+    for (const key of this.pending.byDomain.keys(domain)) {
+      const row = this.pending.get(key)!;
       if (row.origin === origin) {
         if (confirmed.has(row.payTo)) {
           // A new confirmation is saved, so the route still counts after a restart.
@@ -627,15 +777,67 @@ export class Catalog {
           this.pending.delete(key);
           changed = true;
         }
-      } else if (row.domain === domain && row.confirmed) {
+      } else if (row.confirmed) {
         waiting.push(key);
       }
     }
-    while (waiting.length > CATALOG_LIMITS.maxEntriesPerDomain) {
-      waiting.splice(waiting.indexOf(this.forgetLeastPaid(waiting)), 1);
-      changed = true;
+    const forgetDown = (keys: string[], limit: number) => {
+      while (keys.length > limit) keys.splice(keys.indexOf(this.forgetLeastPaid(keys)), 1);
+    };
+    before.waiting = this.pending.size;
+    if (this.trimDomain(domain, waiting, this.pending, forgetDown)) changed = true;
+    const removedWaiting = before.waiting - this.pending.size;
+    // Over the domain's limit once its hosts confirm, as after a limit was lowered: said, as on load.
+    if (removedListings || removedWaiting) {
+      this.log({ event: "catalog_trimmed", domain, listings: listed.size, waiting: this.pending.size, removed: { perDomain: removedListings, waiting: removedWaiting } });
     }
     if (changed) this.changed();
+  }
+
+  /**
+   * Bring a domain's counted keys (in the pool's order) within its limits with `trim`: under an override the routes
+   * outside its pair first, then all of them. Returns whether anything was over.
+   */
+  private trimDomain(domain: string, keys: string[], pool: RoutePool, trim: (keys: string[], limit: number) => void): boolean {
+    const rule = this.policy.forDomain(domain);
+    const usual = CATALOG_LIMITS.maxEntriesPerDomain;
+    const steps: [string[], number][] = rule
+      ? [[keys.filter((key) => pool.route(key).payTo !== rule.payTo), usual], [keys, rule.limit]]
+      : [[keys, usual]];
+    let over = false;
+    for (const [subset, limit] of steps) {
+      const left = subset.filter((key) => pool.has(key));
+      if (left.length <= limit) continue;
+      trim(left, limit);
+      over = true;
+    }
+    return over;
+  }
+
+  /**
+   * The limits a route of `payTo` on `domain` counts toward under its recipient, narrowest first. Without an override
+   * that is the usual limit. Under one, the override's pair counts toward the override's limit, and any other route
+   * toward the usual limit among the routes outside the pair and the override's limit among all. A `domain` of
+   * undefined stands for a route outside any pair, which is what a trim of the whole recipient applies.
+   */
+  private recipientLimits(pool: RoutePool, payTo: string, domain: string | undefined): Limit[] {
+    const keys = pool.byPayTo.keys(payTo);
+    const rule = this.policy.forPayTo(payTo);
+    const usual = CATALOG_LIMITS.maxEntriesPerPayTo;
+    if (!rule) return [{ keys, limit: usual }];
+    if (rule.domain === domain) return [{ keys, limit: rule.limit }];
+    return [{ keys: keys.filter((key) => pool.route(key).domain !== rule.domain), limit: usual }, { keys, limit: rule.limit }];
+  }
+
+  /** The same under a domain, counting the keys `counted` keeps: waiting routes count once their host confirmed them. */
+  private domainLimits(pool: RoutePool, domain: string, payTo: string, counted?: (key: string) => boolean): Limit[] {
+    const all = pool.byDomain.keys(domain);
+    const keys = counted ? all.filter(counted) : all;
+    const rule = this.policy.forDomain(domain);
+    const usual = CATALOG_LIMITS.maxEntriesPerDomain;
+    if (!rule) return [{ keys, limit: usual }];
+    if (rule.payTo === payTo) return [{ keys, limit: rule.limit }];
+    return [{ keys: keys.filter((key) => pool.route(key).payTo !== rule.payTo), limit: usual }, { keys, limit: rule.limit }];
   }
 
   /**
@@ -800,30 +1002,40 @@ export class Catalog {
   }
 
   private admit(entry: DiscoveryEntry, payTo: string, payers: Payers, paid: bigint, now: number) {
-    const keys = [...this.entries.keys()];
-    const samePayTo = keys.filter((key) => this.entries.get(key)!.accepts[0]!.payTo.toLowerCase() === payTo);
     const cutoff = new Date(now - CATALOG_LIMITS.staleMs).toISOString();
     const victims = new Set<string>();
-    const domain = this.originVerifier && domainOf(entry.resource);
-    const sameDomain = domain ? keys.filter((key) => domainOf(this.entries.get(key)!.resource) === domain) : [];
-    const domainFull = sameDomain.length >= CATALOG_LIMITS.maxEntriesPerDomain;
+    const domain = domainOf(entry.resource);
+    const full = ({ keys, limit }: Limit) => keys.length >= limit;
+    // Narrowest first: every key of a narrower limit is also counted by the wider one.
+    const recipientFull = this.recipientLimits(this.entries, payTo, domain).filter(full);
+    const domainFull = this.originVerifier ? this.domainLimits(this.entries, domain, payTo).filter(full) : [];
 
-    if (samePayTo.length >= CATALOG_LIMITS.maxEntriesPerPayTo) {
-      // The recipient's stale routes can go at any strength, and its weakest route once this one is paid more.
-      // The least recently paid of them goes, one on a full domain first, since that frees the domain's slot too.
+    if (recipientFull.length) {
+      // The recipient's stale routes can go at any strength, and its weakest route once this one is paid more. Under
+      // an override a route outside the pair replaces only another outside it while those are at their limit. The
+      // least recently paid of them goes, one on a full domain first, since that frees the domain's slot too.
+      const samePayTo = recipientFull[0]!.keys;
       const weakest = this.weakest(samePayTo, "paid")!;
       const replaceable = samePayTo.filter((key) => this.stale(key, cutoff) || (key === weakest && paid > this.measure(key, "paid")));
-      const onDomain = new Set(sameDomain);
-      const replacement = (domainFull ? this.oldest(replaceable.filter((key) => onDomain.has(key))) : undefined) ?? this.oldest(replaceable);
+      let replacement: string | undefined;
+      for (const { keys } of domainFull) {
+        const onDomain = new Set(keys);
+        replacement = this.oldest(replaceable.filter((key) => onDomain.has(key)));
+        if (replacement !== undefined) break;
+      }
+      replacement ??= this.oldest(replaceable);
       if (replacement === undefined) return "no room for this payTo";
       victims.add(replacement);
     }
 
     // A catalog saved before the domain quota existed can be over it until its hosts are checked, so each limit
     // frees every slot it still needs after the replacements already chosen, or refuses.
-    if (domainFull && !this.takeStale(sameDomain, CATALOG_LIMITS.maxEntriesPerDomain, cutoff, victims)) return "no room for this domain";
+    for (const { keys, limit } of domainFull) {
+      if (!this.takeStale(keys, limit, cutoff, victims)) return "no room for this domain";
+    }
 
     if (this.entries.size - victims.size >= CATALOG_LIMITS.maxEntries) {
+      const keys = [...this.entries.keys()];
       if (this.originVerifier) {
         if (!this.takeStale(keys, CATALOG_LIMITS.maxEntries, cutoff, victims)) return "no room in the catalog";
       } else {
@@ -928,6 +1140,7 @@ export class Catalog {
     // With origin control a sale is recorded only once the origin has confirmed its payTo.
     const row = { payTo, origin: originOf(entry.resource), domain: domainOf(entry.resource), confirmed: this.originVerifier !== undefined, payers, paid, lastPaid: now, versions };
     this.pending.set(key, row);
+    this.expiresBy(now + CATALOG_LIMITS.staleMs);
     this.trimPending(key);
     this.changed();
   }
@@ -948,32 +1161,29 @@ export class Catalog {
    */
   private trimPending(key: string) {
     const row = this.pending.get(key)!;
-    let samePayTo = 0;
-    let sameDomain = 0;
-    for (const other of this.pending.values()) {
-      if (other.payTo === row.payTo) samePayTo++;
-      if (other.domain === row.domain && other.confirmed) sameDomain++;
-    }
-    const exceeded: ((other: WaitingEntry) => boolean)[] = [];
-    if (samePayTo > CATALOG_LIMITS.maxEntriesPerPayTo) exceeded.push((other) => other.payTo === row.payTo);
-    if (this.originVerifier && sameDomain > CATALOG_LIMITS.maxEntriesPerDomain) {
-      exceeded.push((other) => other.domain === row.domain && other.confirmed);
+    const over = ({ keys, limit }: Limit) => keys.length > limit;
+    // Each exceeded limit's keys, in insertion order: least recently paid first.
+    const exceeded = this.recipientLimits(this.pending, row.payTo, row.domain).filter(over).map(({ keys }) => keys);
+    if (this.originVerifier) {
+      const confirmed = (other: string) => this.pending.get(other)!.confirmed;
+      exceeded.push(...this.domainLimits(this.pending, row.domain, row.payTo, confirmed).filter(over).map(({ keys }) => keys));
     }
     if (this.pending.size > CATALOG_LIMITS.maxPendingKeys) {
-      const party = (other: WaitingEntry) => this.originVerifier ? other.domain : other.payTo;
-      const counts = new Map<string, number>();
-      for (const other of this.pending.values()) counts.set(party(other), (counts.get(party(other)) ?? 0) + 1);
-      const most = Math.max(...counts.values());
-      exceeded.push((other) => other === row || counts.get(party(other)) === most);
+      // Beyond the total: the routes of the parties with the most waiting, and this route itself.
+      const byParty = this.originVerifier ? this.pending.byDomain : this.pending.byPayTo;
+      const partyOf = (other: string) => {
+        const route = this.pending.route(other);
+        return this.originVerifier ? route.domain : route.payTo;
+      };
+      const most = byParty.largest();
+      exceeded.push([...this.pending.keys()].filter((other) => other === key || byParty.size(partyOf(other)) === most));
     }
-    if (exceeded.length) this.forgetLeastPaid(this.pendingKeys((other) => exceeded.every((within) => within(other))));
-  }
-
-  /** Keys of the remembered entries that match, in insertion order: least recently paid first. */
-  private pendingKeys(match: (row: WaitingEntry) => boolean) {
-    const keys: string[] = [];
-    for (const [key, row] of this.pending) if (match(row)) keys.push(key);
-    return keys;
+    if (!exceeded.length) return;
+    // The candidates are within every exceeded limit, kept in insertion order.
+    const [narrowest, ...wider] = [...exceeded].sort((a, b) => a.length - b.length);
+    const others = wider.map((keys) => new Set(keys));
+    const keys = narrowest!.filter((other) => others.every((set) => set.has(other)));
+    if (keys.length) this.forgetLeastPaid(keys);
   }
 
   /** Forget the least paid of `keys`, the first of them among equals, and return its key. */
@@ -1012,8 +1222,9 @@ export class Catalog {
     return { row: listed, expiresAt: lastPaid + CATALOG_LIMITS.maxAgeMs };
   }
 
-  private loadPending(stored: unknown, now: number) {
-    if (!Array.isArray(stored)) return stored !== undefined;
+  /** Load the saved waiting routes. Returns whether any changed as loaded, and how many the limits dropped. */
+  private loadPending(stored: unknown, now: number): { adjusted: boolean; trimmed: number } {
+    if (!Array.isArray(stored)) return { adjusted: stored !== undefined, trimmed: 0 };
     let adjusted = false;
     const waiting = new Map<string, WaitingEntry>();
     for (const row of stored) {
@@ -1037,7 +1248,7 @@ export class Catalog {
       waiting.set(row.key, { payTo, origin: originOf(resource), domain: domainOf(resource), confirmed: row.confirmed === true, payers, paid, lastPaid, versions });
     }
     this.replayPending([...waiting].sort(([, a], [, b]) => a.lastPaid - b.lastPaid));
-    return adjusted || this.pending.size !== stored.length;
+    return { adjusted: adjusted || this.pending.size !== stored.length, trimmed: waiting.size - this.pending.size };
   }
 
   /** Remember `rows` again in their order, each within the limits the catalog keeps now. */
@@ -1045,23 +1256,44 @@ export class Catalog {
     this.pending.clear();
     for (const [key, row] of rows) {
       this.pending.set(key, row);
+      this.expiresBy(row.lastPaid + CATALOG_LIMITS.staleMs);
       this.trimPending(key);
     }
   }
 
   private put(key: string, entry: DiscoveryEntry, payers: Payers, paid: bigint) {
     this.entries.set(key, entry);
+    this.reorder(key, entry);
+    this.expiresBy(Date.parse(entry.lastUpdated) + CATALOG_LIMITS.maxAgeMs);
     this.haystacks.set(key, haystack(entry));
-    // The key holds the resource, so its domain never changes.
-    if (!this.domains.has(key)) this.domains.set(key, domainOf(entry.resource));
     this.payers.set(key, payers);
     this.paid.set(key, paid);
   }
 
+  /**
+   * Keep the cached order once `key` is stored as `entry`, or removed. A payment dates its entry now, after every
+   * other entry, so it goes first; an entry dated the same as the first is placed by a new sort, which orders equals
+   * as stored.
+   */
+  private reorder(key: string, entry?: DiscoveryEntry) {
+    const order = this.order;
+    if (!order) return;
+    const at = order.findIndex((listed) => listed.key === key);
+    if (at >= 0) order.splice(at, 1);
+    if (!entry) return;
+    if (order.length && entry.lastUpdated <= order[0]!.entry.lastUpdated) this.order = undefined;
+    else order.unshift({ key, entry, origin: this.entries.route(key).origin });
+  }
+
+  /** Something stored can expire after `at` (ms): see `nextExpiry`. */
+  private expiresBy(at: number) {
+    if (at < this.nextExpiry) this.nextExpiry = at;
+  }
+
   private remove(key: string) {
     this.entries.delete(key);
+    this.reorder(key);
     this.haystacks.delete(key);
-    this.domains.delete(key);
     this.payers.delete(key);
     this.paid.delete(key);
     this.served.delete(key);
@@ -1098,7 +1330,10 @@ export class Catalog {
     const left = keys.filter((key) => !victims.has(key));
     const needed = left.length - limit + 1;
     if (needed <= 0) return true;
-    const oldest = left.sort((a, b) => this.entries.get(a)!.lastUpdated.localeCompare(this.entries.get(b)!.lastUpdated)).slice(0, needed);
+    // One slot, the usual case, needs only the least recently paid: the first among equals, as a stable sort puts it.
+    const oldest = needed === 1
+      ? [this.oldest(left)!]
+      : left.sort((a, b) => this.entries.get(a)!.lastUpdated.localeCompare(this.entries.get(b)!.lastUpdated)).slice(0, needed);
     if (!this.stale(oldest.at(-1)!, cutoff)) return false;
     for (const key of oldest) victims.add(key);
     return true;
@@ -1122,21 +1357,32 @@ export class Catalog {
     return (this.entries.get(a)?.lastUpdated ?? "") < (this.entries.get(b)?.lastUpdated ?? "");
   }
 
-  /** Drop entries not paid for within maxAgeMs. Runs on load, on every record and on every read. */
+  /**
+   * Drop entries not paid for within maxAgeMs, and waiting routes within staleMs. Runs on load, on every record and on
+   * every read, and scans only once something can have expired (`nextExpiry`).
+   */
   private expire(now = this.clock()) {
-    const cutoff = new Date(now - CATALOG_LIMITS.maxAgeMs).toISOString();
+    const { maxAgeMs, staleMs } = CATALOG_LIMITS;
+    if (now <= this.nextExpiry && maxAgeMs === this.expiryLimits.maxAgeMs && staleMs === this.expiryLimits.staleMs) return;
+    const cutoff = new Date(now - maxAgeMs).toISOString();
     let removed = false;
+    let next = Infinity;
     for (const [k, e] of this.entries) {
       if (e.lastUpdated < cutoff) {
         this.remove(k);
         removed = true;
-      }
+      } else next = Math.min(next, Date.parse(e.lastUpdated) + maxAgeMs);
     }
     for (const [k, p] of this.pending) {
-      if (p.lastPaid >= now - CATALOG_LIMITS.staleMs) continue;
+      if (p.lastPaid >= now - staleMs) {
+        next = Math.min(next, p.lastPaid + staleMs);
+        continue;
+      }
       this.pending.delete(k);
       removed = true;
     }
+    this.nextExpiry = next;
+    this.expiryLimits = { maxAgeMs, staleMs };
     if (removed) this.changed();
   }
 
@@ -1147,46 +1393,75 @@ export class Catalog {
     for (const k of sorted.slice(keep)) this.remove(k);
   }
 
-  private matches(e: DiscoveryEntry, p: Omit<ListParams, "limit" | "offset">): boolean {
+  /** Whether a listed entry is served for these filters. Its origin's confirmation is checked at every read. */
+  private matches({ entry: e, origin }: Ordered, p: Omit<ListParams, "limit" | "offset">, payTo: string | undefined): boolean {
     if (p.type && e.type !== p.type) return false;
-    if (this.originVerifier && !this.originVerifier.confirms(originOf(e.resource), e.accepts[0]!.payTo)) return false;
+    if (this.originVerifier && !this.originVerifier.confirms(origin, e.accepts[0]!.payTo)) return false;
     return e.accepts.some(
       (a) =>
-        (!p.payTo || a.payTo.toLowerCase() === p.payTo.toLowerCase()) &&
+        (!payTo || a.payTo.toLowerCase() === payTo) &&
         (!p.scheme || a.scheme === p.scheme) &&
         (!p.network || a.network === p.network),
     );
   }
 
-  private sorted(): DiscoveryEntry[] {
-    return [...this.entries.values()].sort((a, b) => b.lastUpdated.localeCompare(a.lastUpdated));
+  /**
+   * Most recently paid first; among equals, in the order entries were stored (a stable sort). Dates are all in one ISO
+   * form (`normalize`), so comparing them as strings orders them by time.
+   */
+  private sorted(): Ordered[] {
+    this.order ??= Array.from(this.entries, ([key, entry]) => ({ key, entry, origin: this.entries.route(key).origin }))
+      .sort((a, b) => (a.entry.lastUpdated < b.entry.lastUpdated ? 1 : a.entry.lastUpdated > b.entry.lastUpdated ? -1 : 0));
+    return this.order;
   }
 
   list(p: ListParams) {
     this.expire();
-    const limit = Math.min(Math.max(p.limit ?? 20, 1), MAX_LIMIT);
-    const offset = Math.max(p.offset ?? 0, 0);
-    const all = this.sorted().filter((e) => this.matches(e, p));
-    return { x402Version: 2, items: all.slice(offset, offset + limit), pagination: { limit, offset, total: all.length } };
+    const limit = pageBound(p.limit, 20, 1, MAX_LIMIT);
+    const offset = pageBound(p.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const payTo = p.payTo?.toLowerCase();
+    const items: DiscoveryEntry[] = [];
+    let total = 0;
+    for (const listed of this.sorted()) {
+      if (!this.matches(listed, p, payTo)) continue;
+      if (total >= offset && items.length < limit) items.push(listed.entry);
+      total++;
+    }
+    return { x402Version: 2, items, pagination: { limit, offset, total } };
   }
 
   /** Throws QueryTooLongError when the query breaks CATALOG_LIMITS. */
   search(p: ListParams & { query: string }) {
-    const limit = Math.min(Math.max(p.limit ?? 20, 1), MAX_LIMIT);
+    const limit = pageBound(p.limit, 20, 1, MAX_LIMIT);
     const q = p.query.trim().toLowerCase();
     const words = q === "" ? [] : q.split(/\s+/);
     if (q.length > CATALOG_LIMITS.maxQueryChars || words.length > CATALOG_LIMITS.maxQueryWords) {
       throw new QueryTooLongError(`a query is at most ${CATALOG_LIMITS.maxQueryChars} characters and ${CATALOG_LIMITS.maxQueryWords} words`);
     }
     this.expire();
+    const payTo = p.payTo?.toLowerCase();
+    // In serving order, so the search stops at the first match past the limit.
     const found: DiscoveryEntry[] = [];
-    for (const [k, e] of this.entries) {
-      if (!this.matches(e, p)) continue;
-      const hay = this.haystacks.get(k) ?? "";
-      if (words.every((w) => hay.includes(w))) found.push(e);
+    for (const listed of this.sorted()) {
+      if (!this.matches(listed, p, payTo)) continue;
+      const hay = this.haystacks.get(listed.key) ?? "";
+      if (!words.every((w) => hay.includes(w))) continue;
+      if (found.length === limit) return { x402Version: 2, resources: found, partialResults: true, pagination: null };
+      found.push(listed.entry);
     }
-    found.sort((a, b) => b.lastUpdated.localeCompare(a.lastUpdated));
-    return { x402Version: 2, resources: found.slice(0, limit), partialResults: found.length > limit, pagination: null };
+    return { x402Version: 2, resources: found, partialResults: false, pagination: null };
+  }
+
+  /**
+   * What the catalog holds and, with origin control, how its checks keep up (`OriginVerifier.stats`): logged from time
+   * to time, so a facilitator falling behind is seen before listings drop out.
+   */
+  stats() {
+    const origins = new Set<string>();
+    for (const route of this.entries.routes()) origins.add(route.origin);
+    for (const route of this.pending.routes()) origins.add(route.origin);
+    const checks = this.originVerifier && { ...this.originVerifier.stats(), overdueOrigins: this.overdueOrigins };
+    return { entries: this.entries.size, waiting: this.pending.size, origins: origins.size, ...checks };
   }
 
   /** Write pending changes now, synchronously. Call it just before the process exits. */
@@ -1257,7 +1532,7 @@ export class Catalog {
       const alternatives = this.alternatives.get(k)?.map(snapshotVersion);
       entries.push({
         key: k,
-        domain: alternatives?.length ? this.domains.get(k) : undefined,
+        domain: alternatives?.length ? this.entries.route(k).domain : undefined,
         entry: {
           ...e, payers: this.payers.get(k) ?? new Map(), paid: String(this.paid.get(k) ?? 0n),
           score: v?.score ?? 0, scoreAt: v?.at ?? 0, schemesPaid: Object.fromEntries(this.schemesPaid.get(k) ?? []),
