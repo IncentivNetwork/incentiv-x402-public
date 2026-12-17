@@ -30,6 +30,17 @@ import { BundlerRpcError, bundlerRpc, nonceRefusal, USER_AGENT } from "../src/us
 import { encodeAbiParameters, encodeEventTopics, HttpRequestError, RpcRequestError, zeroAddress, type Address, type Hex } from "viem";
 import { entryPointAbi, erc20Abi } from "../src/abi.js";
 
+
+/** Every page of a listing: a recipient can hold more listings than one page shows. */
+function listAll(c: Catalog, p: { payTo?: string; type?: string; scheme?: string; network?: string } = {}) {
+  const items: ReturnType<Catalog["list"]>["items"] = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = c.list({ ...p, limit: 100, offset });
+    items.push(...page.items);
+    if (offset + 100 >= page.pagination.total) return items;
+  }
+}
+
 const merchant = "0x832166144c59Ed3524878441fa67F91615d2133B";
 const req = (payTo = merchant) => ({ scheme: "incentiv-eoa-tx", network: "eip155:24101" as const, asset: MAINNET.usdc, amount: "1", payTo, maxTimeoutSeconds: 120, extra: {} });
 const payment: { token: Address; to: Address; amount: bigint } = { token: MAINNET.usdc, to: "0x0000000000000000000000000000000000000001", amount: 1n };
@@ -94,7 +105,7 @@ test("the catalog refuses oversized, malformed and non-http discovery info", () 
 test("junk listings sent to a merchant's payTo do not block its new routes, and cannot push out established ones", () => {
   const t0 = Date.parse("2026-11-19T00:00:00Z");
   const c = new Catalog(undefined, () => t0 + 10_000);
-  const urls = () => c.list({ payTo: merchant, limit: 100 }).items.map((e) => e.resource);
+  const urls = () => listAll(c, { payTo: merchant }).map((e) => e.resource);
   // The merchant's real route, paid by three customers.
   for (let i = 0; i < 3; i++) c.record(payload("https://api.merchant.example/v1") as never, req(), new Date(t0 + i), addr(100 + i));
   // One attacker address pays the merchant 1 unit, over and over, with junk URLs.
@@ -121,7 +132,7 @@ test("one junk payment cannot evict a listing with a single repeat customer", ()
   }
   // Repeat payments by one junk payer stop counting at maxPaymentsPerPayer, which only ties.
   for (let i = 0; i < 10; i++) c.record(payload("https://junk.example/0") as never, req(), new Date(t0 + 2000 + i), addr(1));
-  assert.equal(c.list({ payTo: merchant, limit: 100 }).items.filter((e) => e.resource.includes("junk")).length, 0);
+  assert.equal(listAll(c, { payTo: merchant }).filter((e) => e.resource.includes("junk")).length, 0);
 });
 
 test("a payTo filled with junk admits the merchant's new route once it has more customers than the junk has payments", () => {
@@ -156,7 +167,7 @@ test("a full payTo of established listings refuses a one-payment newcomer, unles
   assert.equal(junk.status, "rejected");
   assert.equal(junk.rejectedReason, "no room for this payTo");
   assert.equal(c.list({ payTo: merchant, limit: 100 }).pagination.total, CATALOG_LIMITS.maxEntriesPerPayTo);
-  assert.ok(!c.list({ payTo: merchant, limit: 100 }).items.some((e) => e.resource.includes("junk")));
+  assert.ok(!listAll(c, { payTo: merchant }).some((e) => e.resource.includes("junk")));
 
   clock = t0 + CATALOG_LIMITS.staleMs + 1;
   assert.equal(c.record(payload("https://api.merchant.example/new") as never, req(), new Date(clock), addr(2)).status, "success", "a stale entry makes way");
@@ -168,7 +179,7 @@ test("self-payments add a listing but no strength", () => {
   for (let r = 0; r < CATALOG_LIMITS.maxEntriesPerPayTo; r++) c.record(payload(`https://api.merchant.example/r${r}`) as never, req(), new Date(t0), addr(1000 + r));
   // The merchant paying itself many times does not make a listing stronger than one paid by a customer.
   for (let i = 0; i < 10; i++) c.record(payload("https://api.merchant.example/self") as never, req(), new Date(t0 + 1), merchant);
-  assert.ok(!c.list({ payTo: merchant, limit: 100 }).items.some((e) => e.resource.endsWith("/self")));
+  assert.ok(!listAll(c, { payTo: merchant }).some((e) => e.resource.endsWith("/self")));
 });
 
 test("one-off payments to fresh addresses cannot wipe a full catalog's established listings", () => {
@@ -232,7 +243,7 @@ test("a catalog file over the limits, or with path-only resources, is trimmed on
   const c = new Catalog(path, () => now);
   assert.equal(c.list({}).pagination.total, CATALOG_LIMITS.maxEntries);
   assert.equal(c.list({ payTo: merchant }).pagination.total, CATALOG_LIMITS.maxEntriesPerPayTo, "the per-payTo cap holds, and the strongest are kept");
-  assert.ok(!c.list({ payTo: merchant, limit: 100 }).items.some((e) => e.resource.startsWith("/")), "path-only resources are dropped");
+  assert.ok(!listAll(c, { payTo: merchant }).some((e) => e.resource.startsWith("/")), "path-only resources are dropped");
   assert.ok(!("payments" in c.list({}).items[0]!), "the payment count is not served");
   assert.equal(Object.keys(JSON.parse(readFileSync(path, "utf8"))).length, CATALOG_LIMITS.maxEntries, "the trimmed file is saved");
 });
@@ -342,7 +353,7 @@ test("expiry applies below capacity, on reads, and before choosing which entry m
   for (let i = 0; i < CATALOG_LIMITS.maxEntriesPerPayTo - 1; i++) d.record(payload(`https://api.example.com/r${i}`) as never, req(), new Date(t0 + CATALOG_LIMITS.maxAgeMs));
   clock = t0 + CATALOG_LIMITS.maxAgeMs + 1;
   d.record(payload("https://api.example.com/new") as never, req());
-  const urls = d.list({ payTo: merchant, limit: 100 }).items.map((e) => e.resource);
+  const urls = listAll(d, { payTo: merchant }).map((e) => e.resource);
   assert.ok(!urls.includes("https://api.example.com/popular"));
   assert.ok(urls.includes("https://api.example.com/new"));
   assert.equal(urls.length, CATALOG_LIMITS.maxEntriesPerPayTo);
@@ -803,7 +814,7 @@ test("zero-width characters and Unicode separators are handled, and mimeType mus
     p.resource.description = description;
     if (mimeType !== undefined) p.resource.mimeType = mimeType;
     c.record(p as never, req());
-    return c.list({ limit: 100 }).items.find((e) => e.resource === url)!;
+    return listAll(c).find((e) => e.resource === url)!;
   };
   assert.equal(rec("https://a.example/zw", "pay\u200Bpal").description, undefined);
   assert.equal(rec("https://a.example/bom", "x\uFEFFy").description, undefined);
@@ -2601,7 +2612,7 @@ for (const details of ["saved", "left out"] as const) test(`a refused entry and 
   const b = bazaar();
   b.info.output = { type: "json", example: { other: true } };
   assert.equal(c.record(payload(url, b) as never, req(), undefined, addr(2000)).rejectedReason, "another version of this listing has more recent payments");
-  assert.equal(c.list({ payTo: merchant, limit: 100 }).items.some((e) => e.resource === url), false, "nothing was pushed out for it");
+  assert.equal(listAll(c, { payTo: merchant }).some((e) => e.resource === url), false, "nothing was pushed out for it");
   // B is paid 7 more times while waiting (8 in all), each refused while A has earned more.
   for (let i = 1; i < 8; i++) assert.equal(c.record(payload(url, b) as never, req(), undefined, addr(2000 + i)).status, "rejected");
   const waiting = (catalog: Catalog) => {
@@ -2619,7 +2630,7 @@ for (const details of ["saved", "left out"] as const) test(`a refused entry and 
   const outcomes = [0, 1, 2, 3].map((i) => c.record(payload(url, b) as never, req(), undefined, addr(3000 + i)).status);
   assert.deepEqual(outcomes, ["rejected", "rejected", "rejected", "success"]);
   // The payment brings B's details back: they are what is served.
-  const served = c.list({ payTo: merchant, limit: 100 }).items.find((e) => e.resource === url)!;
+  const served = listAll(c, { payTo: merchant }).find((e) => e.resource === url)!;
   assert.deepEqual((served.extensions as { bazaar: { info: { output: unknown } } }).bazaar.info.output, b.info.output);
 });
 type WaitingRow = { payTo: string; domain: string; confirmed: boolean; payers: Map<string, number>; paid: bigint; lastPaid: number; versions: { fingerprint: string; score: number; at: number }[] };
@@ -4889,7 +4900,7 @@ test("an origin that switches protocols fails its check, and the background chec
   const pass = catalog.refreshOriginProofs().then(() => "ended");
   assert.equal(await Promise.race([pass, stalled]), "ended", "the closed request ends the check before its deadline");
   clearTimeout(timer);
-  assert.equal(verifier.refreshSlots, OriginVerifier.concurrency, "the check gave its slot back");
+  assert.equal(verifier.refreshSlots, OriginVerifier.backgroundSlots, "the check gave its slot back");
   switches = false;
   now += 31_000;
   await catalog.refreshOriginProofs();
@@ -4974,7 +4985,7 @@ test("origin refresh checks the soonest-expiring proofs first and keeps a slot f
   const quote = req(listingAccount.address);
   const client = { request: async () => "0x" } as never;
   // One more confirmed origin than there are slots, listed latest-expiring first, and one origin that keeps failing.
-  const confirmed = Array.from({ length: OriginVerifier.concurrency + 1 }, (_, i) => `https://p${i}.example.com`);
+  const confirmed = Array.from({ length: OriginVerifier.backgroundSlots + 1 }, (_, i) => `https://p${i}.example.com`);
   const failing = "https://failing.example.com";
   for (const origin of [...confirmed].reverse().concat(failing)) {
     const p = payload(`${origin}/paid`, bazaar(), quote.payTo) as PaymentPayload;
@@ -4995,12 +5006,12 @@ test("origin refresh checks the soonest-expiring proofs first and keeps a slot f
   catalog.requireOriginControl(verifier);
   now += 25 * 60_000;
   await catalog.refreshOriginProofs();
-  const urgent = OriginVerifier.concurrency - 1;
+  const urgent = OriginVerifier.backgroundSlots - 1;
   assert.deepEqual(checked.slice(0, urgent), confirmed.slice(0, urgent), "the soonest-expiring proofs go first");
   assert.deepEqual(checked.slice(urgent), [failing], "one slot is kept for a retry");
 });
 
-test("new listings that take every slot they may leave the background checks half, a retry included", async () => {
+test("new listings that take every slot they may leave the background checks theirs, a retry included", async () => {
   let now = Date.now();
   const clock = () => now;
   const catalog = new Catalog(undefined, clock);
@@ -5379,7 +5390,7 @@ test("a new listing waits up to three seconds behind at most eight others, and a
   assert.equal(reads.length, OriginVerifier.concurrency, "nothing that waited was read");
 });
 
-test("new listings leave half the check slots to the background checks however many wait", async () => {
+test("new listings leave the background checks their slots however many wait", async () => {
   let open = false;
   const started: string[] = [];
   const gates: (() => void)[] = [];
@@ -5408,14 +5419,14 @@ test("new listings leave half the check slots to the background checks however m
   await Promise.all([...admissions, refresh]);
 });
 
-test("the origin cache keeps the newest 4,096 confirmations and 128 failures", async () => {
+test("the origin cache keeps the newest 8,192 confirmations and 128 failures", async () => {
   let confirm = true;
   let reads = 0;
   const verifier = new OriginVerifier(() => 0, async () => {
     reads++;
     return confirm ? new Set([merchant.toLowerCase()]) : undefined;
   });
-  for (let i = 0; i <= 4_096; i++) await verifier.check(`https://o${i}.example.com`);
+  for (let i = 0; i <= 8_192; i++) await verifier.check(`https://o${i}.example.com`);
   assert.equal(verifier.confirms("https://o0.example.com", merchant), false, "the oldest confirmation went");
   assert.equal(verifier.confirms("https://o1.example.com", merchant), true);
   confirm = false;
@@ -5603,7 +5614,7 @@ test("a read for one more recipient whose confirmation left the cache meanwhile 
   let release!: () => void;
   gate = new Promise((resolve) => { release = resolve; });
   const reread = verifier.check(origin, false, listingAccount.address);
-  for (let i = 0; i < 4_096; i++) await verifier.check(`https://other${i}.example.com`);
+  for (let i = 0; i < 8_192; i++) await verifier.check(`https://other${i}.example.com`);
   assert.equal(verifier.confirms(origin, merchant), false, "newer confirmations pushed the origin out of the cache");
   release();
   assert.equal((await reread)?.has(listingAccount.address.toLowerCase()), true);
@@ -5699,7 +5710,7 @@ test("createFacilitatorApp refreshes origin proofs without discovery requests un
   assert.equal(reads, 2, "a closed app checks nothing more");
 });
 
-test("a settled listing queues its verification when every origin slot is busy", async () => {
+test("a settled listing queues its verification when every admission slot is busy", async () => {
   let finish!: () => void;
   const gate = new Promise<void>((resolve) => { finish = resolve; });
   const target = "https://api.example.com";
@@ -5709,8 +5720,8 @@ test("a settled listing queues its verification when every origin slot is busy",
     if (origin !== target) await gate;
     return new Set([listingAccount.address.toLowerCase()]);
   });
-  const background = Array.from({ length: OriginVerifier.concurrency }, (_, i) =>
-    verifier.check(`https://busy${i}.example.com`, true),
+  const background = Array.from({ length: OriginVerifier.admissionSlots }, (_, i) =>
+    verifier.check(`https://busy${i}.example.com`),
   );
   const catalog = new Catalog();
   catalog.requireOriginControl(verifier);
@@ -5723,7 +5734,7 @@ test("a settled listing queues its verification when every origin slot is busy",
   const queued = () => (verifier as unknown as { queued: Map<string, unknown> }).queued.has(target);
   for (const until = Date.now() + 2_000; !queued() && Date.now() < until;) await new Promise<void>((resolve) => setTimeout(resolve, 1));
   assert.ok(queued(), "the admission waits for a slot");
-  assert.equal(started.length, OriginVerifier.concurrency);
+  assert.equal(started.length, OriginVerifier.admissionSlots);
   assert.ok(!started.includes(target));
   finish();
   await Promise.all(background);

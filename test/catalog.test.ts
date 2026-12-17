@@ -64,6 +64,34 @@ test("filters by payTo, scheme and network, and pages", () => {
   assert.equal(page.pagination.total, 2);
 });
 
+test("pages are whole numbers: fractional, NaN and infinite bounds are normalized, and at most 100 come back", () => {
+  const c = new Catalog();
+  for (let i = 0; i < 150; i++) {
+    const payTo = `0x${(0xb000 + i).toString(16).padStart(40, "0")}`;
+    const r = c.record(payload({ resource: { url: `https://api.d${i}.example/weather`, description: "Weather" } }) as never, { ...req, payTo });
+    assert.equal(r.status, "success");
+  }
+  const search = (limit: number | undefined) => c.search({ query: "", limit });
+  const list = (limit: number | undefined, offset?: number) => c.list({ limit, offset });
+
+  assert.deepEqual([search(1.5).resources.length, search(1.5).partialResults], [1, true]);
+  assert.deepEqual([search(NaN).resources.length, search(NaN).partialResults], [20, true]);
+  assert.deepEqual([search(Infinity).resources.length, search(Infinity).partialResults], [100, true]);
+  assert.deepEqual([search(1_000).resources.length, search(1_000).partialResults], [100, true]);
+  assert.deepEqual([search(-Infinity).resources.length, search(-Infinity).partialResults], [1, true]);
+
+  assert.deepEqual([list(1.5).items.length, list(1.5).pagination.limit], [1, 1]);
+  assert.deepEqual([list(NaN).items.length, list(NaN).pagination.limit], [20, 20]);
+  assert.deepEqual([list(1_000).items.length, list(1_000).pagination.limit], [100, 100]);
+  assert.deepEqual([list(Infinity).items.length, list(Infinity).pagination.limit], [100, 100]);
+  assert.deepEqual(list(10, 2.7).pagination, { limit: 10, offset: 2, total: 150 });
+  assert.deepEqual(list(10, 2.7).items, list(10, 2).items);
+  assert.deepEqual(list(10, NaN).items, list(10, 0).items);
+  const beyond = list(10, Infinity);
+  assert.deepEqual([beyond.items.length, beyond.pagination.offset], [0, Number.MAX_SAFE_INTEGER]);
+  assert.equal(JSON.parse(JSON.stringify(beyond)).pagination.offset, Number.MAX_SAFE_INTEGER);
+});
+
 test("search matches words across url, description, name and tags", () => {
   const c = new Catalog();
   c.record(payload() as never, req);

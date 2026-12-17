@@ -4,6 +4,9 @@ import { EOA_SCHEME, NETWORK, SCHEME } from "../constants.js";
 import { LISTING_CHECK_MS, MERCHANT_LISTING_EXTENSION } from "./merchant-listing.js";
 import { Catalog, QueryTooLongError } from "./catalog.js";
 import { ORIGIN_SWEEP_INTERVAL_MS } from "./origin-verifier.js";
+
+/** How often a facilitator with discovery on logs `catalog_stats`. */
+export const CATALOG_STATS_INTERVAL_MS = 10 * 60_000;
 import { IncentivEoaTxFacilitatorScheme } from "../scheme/facilitator-eoa.js";
 import { IncentivUserOpFacilitatorScheme, type FacilitatorOptions } from "../scheme/facilitator.js";
 import { makeChain } from "../userop.js";
@@ -113,12 +116,22 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
   const catalog = options.discovery === true ? (options.catalog ?? new Catalog(undefined, undefined, log)) : undefined;
   const facilitator = new x402Facilitator().register(NETWORK, eoaScheme).register(NETWORK, scheme);
   let originRefresh: ReturnType<typeof setInterval> | undefined;
+  let statsTimer: ReturnType<typeof setInterval> | undefined;
   if (catalog) {
     catalog.requireOriginControl();
     // Proofs are refreshed before they expire whether or not anyone reads the catalog, so a listing whose origin
     // still confirms it never drops out between requests.
     void catalog.refreshOriginProofs();
     originRefresh = setInterval(() => void catalog.refreshOriginProofs(), ORIGIN_SWEEP_INTERVAL_MS).unref();
+    // Counts since the last line. A confirmation that expired before its refresh, or one still waiting for its refresh
+    // after it expired, means the background checks fell behind, and is logged on its own line as well, to alert on.
+    statsTimer = setInterval(() => {
+      const stats = catalog.stats();
+      log({ event: "catalog_stats", ...stats });
+      if (stats.lateRefreshes || stats.overdueOrigins) {
+        log({ event: "origin_refresh_late", lateRefreshes: stats.lateRefreshes, overdueOrigins: stats.overdueOrigins });
+      }
+    }, CATALOG_STATS_INTERVAL_MS).unref();
     facilitator.registerExtension({ key: "bazaar" });
     facilitator.registerExtension({ key: MERCHANT_LISTING_EXTENSION });
   }
@@ -265,5 +278,8 @@ export function createFacilitatorApp(options: FacilitatorAppOptions = {}): {
     res.status(500).json({ error: "internal_error" });
   });
 
-  return { app, scheme, eoaScheme, catalog, close: () => clearInterval(originRefresh) };
+  return { app, scheme, eoaScheme, catalog, close: () => {
+    clearInterval(originRefresh);
+    clearInterval(statsTimer);
+  } };
 }
